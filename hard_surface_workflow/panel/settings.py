@@ -53,6 +53,17 @@ _CATEGORY_ORDER = {"native": 0, "looptools": 1, "edgeflow": 2, "stack": 3, "othe
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
 
+_TOOL_LABELS = {
+    "looptools.bridge": "桥接边环", "looptools.loft": "截面放样", "looptools.circle": "选区圆化",
+    "looptools.curve": "沿曲线调整循环", "looptools.flatten": "平整边环",
+    "looptools.gstretch": "沿标注拟合边环", "looptools.relax": "松弛边环", "looptools.space": "边环等距",
+    "looptools.remove_annotation": "清除当前帧标注",
+    "looptools.remove_gpencil": "清除当前帧蜡笔绘制",
+    "edgeflow.set_flow": "边流随形", "edgeflow.set_linear": "边流拉直",
+    "edgeflow.set_curve": "重建边流曲线", "edgeflow.set_vertex_curve": "重建顶点曲线",
+    "edit_mesh_tools.offset_edges": "偏移边",
+}
+
 
 class Binding:
     """How one descriptor parameter maps to one or more Blender properties."""
@@ -134,7 +145,7 @@ def _load_catalog():
         if declared is not None and declared != key:
             errors.append("{}：descriptor.tool={!r} 与键不一致，按键处理".format(key, declared))
         desc["tool"] = key
-        desc["label"] = _text(desc.get("label") or desc.get("name"), _pretty(key))
+        desc["label"] = _TOOL_LABELS.get(key, _text(desc.get("label") or desc.get("name"), _pretty(key)))
         desc["description"] = _text(desc.get("description"), "")
 
         parameters = desc.get("parameters")

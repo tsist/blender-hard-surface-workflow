@@ -927,12 +927,14 @@ _HANDLERS = (
 )
 
 
-def register():
+def register(*, include_panels=True):
     global _draw_handle
     if _registered:
         return
     try:
         for cls in _CLASSES:
+            if not include_panels and issubclass(cls, bpy.types.Panel):
+                continue
             bpy.utils.register_class(cls)
             _registered.append(cls)
         setattr(bpy.types.WindowManager, _SETTINGS, PointerProperty(type=HSW_PG_face_flow, options={"SKIP_SAVE"}))

@@ -4,7 +4,7 @@
 
 ## 一、项目教程深读与总装手册
 
-位于工作区 `tutorial-library/`，覆盖从一级消费小件到六级航空器的端到端硬表面案例（按授权级别与本地复用规则查阅）：
+位于工作区 `<PROJECT_ROOT>\tutorial-library\`，覆盖从一级消费小件到六级航空器的端到端硬表面案例（按授权级别与本地复用规则查阅）：
 
 - **真实产品一至六级跨梯队速查与总装手册**（`tutorial-library/hard-surface-real-products/`）：
   - 一级消费小件：`消费小件Xbox后续_工程交接速查_20261122.md`（iPhone 14 Pro Max、中画幅概念相机、机械键盘、复古卡带机、Walkman）

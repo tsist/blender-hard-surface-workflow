@@ -24,6 +24,18 @@ class _ImagePoint:
 _points = {}
 _pickers = {}
 _draw_handle = None
+_registered = []
+
+
+def bind_pixel(context, image, pixel):
+    path, size = _source(image)
+    x, y = pixel
+    if not (0 <= x < size[0] and 0 <= y < size[1]):
+        raise ValueError("请填写参考图范围内的像素坐标")
+    signature = _signature(path)
+    digest = _hash_source(path, signature)
+    _points[_window_key(context)] = _ImagePoint(image.session_uid, path, signature, digest, size, tuple(pixel))
+    _tag_views(context.window)
 
 
 def _source(image):
@@ -120,8 +132,8 @@ def _image_region(area, x, y):
 
 class HSW_OT_reference_image_pick(bpy.types.Operator):
     bl_idname = "hsw.reference_image_pick"
-    bl_label = "Pick Reference Landmark"
-    bl_description = "Click a pixel of the original reference image and bind it to this window's face-flow checks"
+    bl_label = "拾取参考地标"
+    bl_description = "点击参考原图像素，为本窗口的面流检查绑定一个地标"
 
     @classmethod
     def poll(cls, context):
@@ -146,7 +158,7 @@ class HSW_OT_reference_image_pick(bpy.types.Operator):
         context.window.cursor_modal_set("CROSSHAIR")
         context.window_manager.modal_handler_add(self)
         context.area.tag_redraw()
-        self.report({"INFO"}, "Click the reference landmark. Esc or right click cancels")
+        self.report({"INFO"}, "点击参考地标，按 Esc 或右键取消")
         return {"RUNNING_MODAL"}
 
     def _finish(self, context):
@@ -179,7 +191,7 @@ class HSW_OT_reference_image_pick(bpy.types.Operator):
             return {"PASS_THROUGH"}
         pixel = _pixel_at(region, event.mouse_x - region.x, event.mouse_y - region.y, self._size)
         if pixel is None:
-            self.report({"WARNING"}, "Click within the original image")
+            self.report({"WARNING"}, "请在参考原图范围内点击")
             return {"RUNNING_MODAL"}
         try:
             image = context.space_data.image
@@ -198,8 +210,8 @@ class HSW_OT_reference_image_pick(bpy.types.Operator):
 
 class HSW_OT_reference_image_clear(bpy.types.Operator):
     bl_idname = "hsw.reference_image_clear"
-    bl_label = "Clear Reference Landmark"
-    bl_description = "Clear the face-flow reference landmark in this window"
+    bl_label = "清除参考地标"
+    bl_description = "清除本窗口的面流参考地标"
 
     @classmethod
     def poll(cls, context):
@@ -286,33 +298,39 @@ def _reset(_unused=None):
 _CLASSES = (HSW_OT_reference_image_pick, HSW_OT_reference_image_clear, HSW_PT_reference_image)
 
 
-def register():
+def _image_menu(self, context):
+    if context.space_data.ui_mode == "VIEW":
+        self.layout.operator(HSW_OT_reference_image_pick.bl_idname)
+        self.layout.operator(HSW_OT_reference_image_clear.bl_idname)
+
+
+def register(*, include_panels=True):
     global _draw_handle
-    if _draw_handle is not None:
+    if _registered:
         return
-    registered = []
     try:
         for cls in _CLASSES:
+            if not include_panels and issubclass(cls, bpy.types.Panel):
+                continue
             bpy.utils.register_class(cls)
-            registered.append(cls)
-        _draw_handle = bpy.types.SpaceImageEditor.draw_handler_add(_draw_marker, (), "WINDOW", "POST_PIXEL")
+            _registered.append(cls)
+        if not bpy.app.background:
+            _draw_handle = bpy.types.SpaceImageEditor.draw_handler_add(_draw_marker, (), "WINDOW", "POST_PIXEL")
+            bpy.types.IMAGE_MT_image.append(_image_menu)
         bpy.app.handlers.load_pre.append(_reset)
     except Exception:
-        if _draw_handle is not None:
-            bpy.types.SpaceImageEditor.draw_handler_remove(_draw_handle, "WINDOW")
-            _draw_handle = None
-        for cls in reversed(registered):
-            bpy.utils.unregister_class(cls)
+        unregister()
         raise
 
 
 def unregister():
     global _draw_handle
-    if _draw_handle is None:
-        return
     _reset()
-    bpy.app.handlers.load_pre.remove(_reset)
-    bpy.types.SpaceImageEditor.draw_handler_remove(_draw_handle, "WINDOW")
-    _draw_handle = None
-    for cls in reversed(_CLASSES):
-        bpy.utils.unregister_class(cls)
+    if _reset in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(_reset)
+    if _draw_handle is not None:
+        bpy.types.SpaceImageEditor.draw_handler_remove(_draw_handle, "WINDOW")
+        bpy.types.IMAGE_MT_image.remove(_image_menu)
+        _draw_handle = None
+    while _registered:
+        bpy.utils.unregister_class(_registered.pop())

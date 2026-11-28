@@ -7,7 +7,7 @@ import bpy
 from mathutils import Vector
 
 from .shell_tools import _destination
-from .surface_sweep_geometry import MM, solve
+from .surface_sweep_geometry import MM, profile_section, solve
 
 TOOL = "surface_sweep"
 RECIPE_KEY = "hsw_surface_sweep_recipe"
@@ -19,7 +19,8 @@ COORD_EPS_MM = 1e-4
 _REQUIRED = {"name", "stations", "ray_direction", "outward_normal", "max_distance_mm",
              "max_jump_mm", "max_normal_angle_deg", "profile", "gap_mm", "min_clearance_mm",
              "dimensional_tolerance_mm", "gap_tolerance_mm"}
-_OPTIONAL = {"sampling_mm", "collection", "preview", "expected_signature", "expected_preview_signature"}
+_OPTIONAL = {"sampling_mm", "collection", "preview", "expected_signature", "expected_preview_signature",
+             "closed_loop", "orthogonal_uv"}
 
 
 def catalog():
@@ -41,6 +42,8 @@ def catalog():
                        "dimensional_tolerance_mm": "Maximum absolute dimensional error in a section.",
                        "gap_tolerance_mm": "Maximum absolute error in the installation gap.",
                        "sampling_mm": "Maximum distance between projected guide samples (default 1.5).",
+                       "closed_loop": "Connect the last station to the first without end caps.",
+                       "orthogonal_uv": "Generate named orthogonal UV strips along the path and around the profile.",
                        "collection": "Destination scene collection for creation.",
                        "preview": "Return validation report without mutating the scene.",
                        "expected_preview_signature": "Bind a commit to the recipe and shell from a previous preview.",
@@ -82,6 +85,12 @@ def _recipe(values):
         result["collection"] = _name(values["collection"], "collection")
     if "preview" in values and type(values["preview"]) is not bool:
         raise ValueError("preview must be a boolean")
+    for key in ("closed_loop", "orthogonal_uv"):
+        if key in values and type(values[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+        if values.get(key):
+            result[key] = True
+    closed = result.get("closed_loop", False)
     for key in ("ray_direction", "outward_normal"):
         result[key] = _vector(values[key], key, normalize=True)
     if Vector(result["ray_direction"]).dot(Vector(result["outward_normal"])) >= -1e-5:
@@ -98,8 +107,9 @@ def _recipe(values):
     if result["min_clearance_mm"] > result["gap_mm"]:
         raise ValueError("min_clearance_mm cannot exceed the nominal gap_mm")
     raw = values["stations"]
-    if not isinstance(raw, list) or not 2 <= len(raw) <= 64:
-        raise ValueError("Give 2–64 named stations")
+    minimum = 3 if closed else 2
+    if not isinstance(raw, list) or not minimum <= len(raw) <= 64:
+        raise ValueError(f"Give {minimum}–64 named stations")
     stations = []
     for index, row in enumerate(raw):
         if (not isinstance(row, dict) or not {"name", "position_mm", "locked"} <= row.keys()
@@ -108,8 +118,11 @@ def _recipe(values):
         name = _name(row["name"], "station name")
         if type(row["locked"]) is not bool:
             raise ValueError(f"{name}: locked must be a boolean")
-        endpoint = index in (0, len(raw) - 1)
-        corner = row.get("corner", "STRAIGHT" if endpoint or (row["locked"] and "radius_mm" not in row) else "ROUND")
+        endpoint = not closed and index in (0, len(raw) - 1)
+        default = "MITER" if closed and row["locked"] and "radius_mm" not in row else "ROUND"
+        if endpoint or (not closed and row["locked"] and "radius_mm" not in row):
+            default = "STRAIGHT"
+        corner = row.get("corner", default)
         if corner not in ("STRAIGHT", "ROUND", "MITER"):
             raise ValueError(f"{name}: unknown corner type")
         if ("radius_mm" in row and corner != "ROUND") or ("miter_limit_deg" in row and corner != "MITER"):
@@ -162,7 +175,10 @@ def _mesh_hash(data):
     face_settings = [(face.material_index, face.use_smooth) for face in data.polygons]
     attributes = [(attr.name, attr.domain, attr.data_type) for attr in data.attributes
                   if not attr.name.startswith(".select_")]
-    return _hash([positions, edges, faces, face_settings, attributes])
+    content = [positions, edges, faces, face_settings, attributes]
+    if data.uv_layers:
+        content.append([(layer.name, [tuple(corner.vector) for corner in layer.uv]) for layer in data.uv_layers])
+    return _hash(content)
 
 
 def _record(obj):
@@ -236,7 +252,7 @@ def _check_output(output, values, target, recipe):
     if (output.type != "MESH" or output.mode != "OBJECT" or output.data.users != 1
             or not output.is_editable or not output.data.is_editable or not _identity(output)
             or output.parent or output.constraints or output.modifiers or output.data.shape_keys
-            or output.animation_data or output.vertex_groups or output.data.uv_layers):
+            or output.animation_data or output.vertex_groups):
         raise ValueError("The managed output needs independent, untransformed mesh data without external edits")
     if record["mesh_sha256"] != _mesh_hash(output.data):
         raise ValueError("The managed sweep mesh was edited outside its recipe")
@@ -347,14 +363,64 @@ def _shade_walls(mesh, report):
     profile_count = report["profile_count"]
     ring_count = report["ring_count"]
     pipe = report["has_inner_wall"]
-    wall_faces = (ring_count - 1) * profile_count * (2 if pipe else 1)
+    wall_faces = (ring_count - int(not report.get("closed_loop"))) * profile_count * (2 if pipe else 1)
     for face in mesh.polygons:
         face.use_smooth = face.index < wall_faces
     if not pipe:
         # Each longitudinal strip is smooth along the path, with hard profile corners.
         for edge in mesh.edges:
             first, last = edge.vertices
-            edge.use_edge_sharp = abs(first - last) == profile_count
+            edge.use_edge_sharp = first % profile_count == last % profile_count
+
+
+def _distance_coordinates(points, closed):
+    coords = [0.0]
+    if closed:
+        points = [*points, points[0]]
+    for before, after in zip(points, points[1:]):
+        coords.append(coords[-1] + (after - before).length)
+    return [value / coords[-1] for value in coords]
+
+
+def _orthogonal_uv(mesh, recipe, report):
+    layer = mesh.uv_layers.new(name="SurfaceSweep")
+    rings, section = report["ring_count"], report["profile_count"]
+    closed = report["closed_loop"]
+    spans = rings - int(not closed)
+    profiles = [profile for profile in profile_section(recipe) if profile]
+    path = _distance_coordinates([Vector(row["position_mm"]) for row in report["stations"]], closed)
+    profiles_v = [_distance_coordinates([Vector(point) for point in profile], True) for profile in profiles]
+    wall_faces = spans * section
+    wall_count = wall_faces * len(profiles)
+    chart_count = len(profiles) + (0 if closed else 2)
+    padding = 0.006
+
+    def inset(u, v, chart):
+        return (padding + (1 - 2 * padding) * u, (chart + padding + (1 - 2 * padding) * v) / chart_count)
+
+    all_points = [point for profile in profiles for point in profile]
+    x_min, x_max = min(point[0] for point in all_points), max(point[0] for point in all_points)
+    y_min, y_max = min(point[1] for point in all_points), max(point[1] for point in all_points)
+    for face in mesh.polygons:
+        if face.index < wall_count:
+            profile_index, logical_face = divmod(face.index, wall_faces)
+            ring, side = divmod(logical_face, section)
+            u0, u1 = path[ring:ring+2]
+            v0, v1 = profiles_v[profile_index][side:side+2]
+            corners = [(u0, v0), (u0, v1), (u1, v1), (u1, v0)]
+            if profile_index:
+                corners.reverse()
+            chart = profile_index
+        else:
+            first_ring = face.vertices[0] % (rings * section) // section == 0
+            chart = len(profiles) + int(not first_ring)
+            corners = []
+            for vertex in face.vertices:
+                profile_index, _ = divmod(vertex, rings * section)
+                x, y = profiles[profile_index][vertex % section]
+                corners.append(((x - x_min) / (x_max - x_min), (y - y_min) / (y_max - y_min)))
+        for corner, (u, v) in zip(face.loop_indices, corners, strict=True):
+            layer.uv[corner].vector = inset(u, v, chart)
 
 
 def execute(target, tool, params):
@@ -378,6 +444,9 @@ def execute(target, tool, params):
         if mesh.validate():
             raise ValueError("Blender detected invalid sweep topology")
         _shade_walls(mesh, report)
+        if recipe.get("orthogonal_uv"):
+            _orthogonal_uv(mesh, recipe, report)
+            report["uv_layer"] = mesh.uv_layers.active.name
         mesh.update()
         if old_mesh is None:
             output = bpy.data.objects.new(recipe["name"], mesh)

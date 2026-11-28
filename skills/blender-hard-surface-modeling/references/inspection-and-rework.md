@@ -50,7 +50,7 @@
   $ctl     = './blenderctl.ps1'
   $blender = (& $ctl discover --summary | ConvertFrom-Json).data.selected_blender.file
   $py      = (Get-ChildItem -Path (Split-Path $blender -Parent) -Recurse -Filter 'python.exe' | Select-Object -First 1).FullName
-  $script  = './.agents/skills/blender-hard-surface-modeling\scripts\plan_step_rewind.py'
+  $script  = './.agents/skills\blender-hard-surface-modeling\scripts\plan_step_rewind.py'
 
   & $py -X utf8 $script $jobDir
   & $py -X utf8 $script $jobDir --before-index 2 --current $currentBlend --output $rewindReqJson
@@ -58,7 +58,7 @@
   ```
 - **按指定顶点回退（`scripts/plan_vertex_rewind.py`）**：后续已经做了其他手调、只想撤回某次单步 `mesh.positions` 作业里的几个点时，用三方坐标比对生成反向坐标请求，自动保留后来的其他手调，遇冲突点自动停下提示。
   ```powershell
-  $script = './.agents/skills/blender-hard-surface-modeling\scripts\plan_vertex_rewind.py'
+  $script = './.agents/skills\blender-hard-surface-modeling\scripts\plan_vertex_rewind.py'
   & $blender --background --factory-startup --disable-autoexec --python-exit-code 1 `
       --python $script -- --job $jobDir --current $currentBlend --output $vertexRewindJson --indices 0
   ```
@@ -73,7 +73,7 @@
 ```powershell
 $ctl    = './blenderctl.ps1'
 $blend  = (& $ctl discover --summary | ConvertFrom-Json).data.selected_blender.file
-$probe  = './.agents/skills/blender-modeling-review\scripts\commercial_qa_scorecard.py'
+$probe  = './.agents/skills\blender-modeling-review\scripts\commercial_qa_scorecard.py'
 
 & $ctl --jobs-dir $jobs --compact model inspect $targetBlend --expected-sha256 $sha --qa-profile render
 & $blend -b --factory-startup -P $probe -- probe --blend $targetBlend --stage white_model --target-level L2 --output "$batch\commercial-probe.json"

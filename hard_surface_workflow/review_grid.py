@@ -488,7 +488,7 @@ def _temporary_scene():
         bpy.data.batch_remove(ids=created)
 
 
-def produce(scene, params, *, output_path=None):
+def produce(scene, params, *, output_path=None, on_tile=None):
     """Render four or nine views into a single PNG using Blender's current dependency graph."""
     layout, shading, display_mode, projection, views, margin, path, (cell, samples) = _options(params, output_path)
     fixed = _fixed_framing(params, projection)
@@ -585,6 +585,8 @@ def produce(scene, params, *, output_path=None):
                           "rect": [x, y + heading, cell, cell], "ortho_scale": camera.data.ortho_scale
                           if camera.data.type == "ORTHO" else None,
                           "camera_position": list(camera.matrix_world.translation)})
+            if on_tile is not None:
+                on_tile(index + 1, len(cameras))
         _write_board(board, path, folder / "board.png")
     geometry = {
         "DEFAULT": "evaluated viewport meshes; WIREFRAME shows budgeted whole unsubdivided mesh cages",
@@ -627,6 +629,27 @@ class HSW_PG_review_grid(bpy.types.PropertyGroup):
     ortho_scale: FloatProperty(name="取景宽度", min=1e-5, max=1e9, default=10, subtype="DISTANCE")
 
 
+def ui_request(context, filepath):
+    settings = getattr(context.scene, SETTINGS_NAME)
+    request = {"layout": settings.layout, "shading": settings.shading, "projection": settings.projection,
+               "display": settings.display, "cell_size": settings.cell_size, "output": bpy.path.abspath(filepath)}
+    if settings.display == "EVALUATED_WIRE" and settings.override_subdivision:
+        request["subdivision_level"] = settings.subdivision_level
+    if settings.target == "COLLECTION":
+        if settings.collection is None:
+            raise ValueError("请选择模型集合")
+        request["collection"] = settings.collection.name
+    elif settings.target == "SELECTED":
+        request["objects"] = [obj.name for obj in context.selected_objects if obj.type in GEOMETRY]
+    if settings.views.strip():
+        entries = [entry.strip() for entry in settings.views.split(",")]
+        request["views"] = [{"camera": entry.split(":", 1)[1].strip()} if entry.lower().startswith("camera:")
+                            else entry for entry in entries]
+    if settings.projection == "ORTHO" and settings.fixed_framing:
+        request["framing"] = {"center": list(settings.frame_center), "ortho_scale": settings.ortho_scale}
+    return request
+
+
 class HSW_OT_review_grid(bpy.types.Operator, ExportHelper):
     bl_idname = "hard_surface.review_grid"
     bl_label = "导出多视角 PNG"
@@ -639,26 +662,8 @@ class HSW_OT_review_grid(bpy.types.Operator, ExportHelper):
         return context.scene is not None and context.mode == "OBJECT"
 
     def execute(self, context):
-        settings = getattr(context.scene, SETTINGS_NAME)
-        request = {"layout": settings.layout, "shading": settings.shading, "projection": settings.projection,
-                   "display": settings.display, "cell_size": settings.cell_size, "output": bpy.path.abspath(self.filepath)}
-        if settings.display == "EVALUATED_WIRE" and settings.override_subdivision:
-            request["subdivision_level"] = settings.subdivision_level
-        if settings.target == "COLLECTION":
-            if settings.collection is None:
-                self.report({"ERROR"}, "请选择模型集合")
-                return {"CANCELLED"}
-            request["collection"] = settings.collection.name
-        elif settings.target == "SELECTED":
-            request["objects"] = [obj.name for obj in context.selected_objects if obj.type in GEOMETRY]
-        if settings.views.strip():
-            entries = [entry.strip() for entry in settings.views.split(",")]
-            request["views"] = [{"camera": entry.split(":", 1)[1].strip()} if entry.lower().startswith("camera:")
-                                else entry for entry in entries]
-        if settings.projection == "ORTHO" and settings.fixed_framing:
-            request["framing"] = {"center": list(settings.frame_center), "ortho_scale": settings.ortho_scale}
         try:
-            result = produce(context.scene, request)
+            result = produce(context.scene, ui_request(context, self.filepath))
         except (ValueError, RuntimeError, OSError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
@@ -674,39 +679,43 @@ class VIEW3D_PT_hsw_review_grid(bpy.types.Panel):
     bl_category = "Hard Surface"
 
     def draw(self, context):
-        settings = getattr(context.scene, SETTINGS_NAME)
-        layout = self.layout
-        for prop in ("layout", "display"):
-            layout.prop(settings, prop)
-        if settings.display not in WIRE_DISPLAYS:
-            layout.prop(settings, "shading")
-        if settings.display == "EVALUATED_WIRE":
-            layout.prop(settings, "override_subdivision")
-            if settings.override_subdivision:
-                layout.prop(settings, "subdivision_level")
-        layout.prop(settings, "projection")
-        layout.prop(settings, "target")
-        if settings.target == "COLLECTION":
-            layout.prop(settings, "collection")
-        layout.prop(settings, "cell_size")
-        layout.prop(settings, "views")
-        if settings.projection == "ORTHO":
-            layout.prop(settings, "fixed_framing")
-            if settings.fixed_framing:
-                layout.column(align=True).prop(settings, "frame_center")
-                layout.prop(settings, "ortho_scale")
-        layout.operator(HSW_OT_review_grid.bl_idname, icon="RENDER_STILL")
+        draw_settings(self.layout, getattr(context.scene, SETTINGS_NAME))
+        self.layout.operator(HSW_OT_review_grid.bl_idname, icon="RENDER_STILL")
+
+
+def draw_settings(layout, settings):
+    for prop in ("layout", "display"):
+        layout.prop(settings, prop)
+    if settings.display not in WIRE_DISPLAYS:
+        layout.prop(settings, "shading")
+    if settings.display == "EVALUATED_WIRE":
+        layout.prop(settings, "override_subdivision")
+        if settings.override_subdivision:
+            layout.prop(settings, "subdivision_level")
+    layout.prop(settings, "projection")
+    layout.prop(settings, "target")
+    if settings.target == "COLLECTION":
+        layout.prop(settings, "collection")
+    layout.prop(settings, "cell_size")
+    layout.prop(settings, "views")
+    if settings.projection == "ORTHO":
+        layout.prop(settings, "fixed_framing")
+        if settings.fixed_framing:
+            layout.column(align=True).prop(settings, "frame_center")
+            layout.prop(settings, "ortho_scale")
 
 
 _CLASSES = (HSW_PG_review_grid, HSW_OT_review_grid, VIEW3D_PT_hsw_review_grid)
 _registered = []
 
 
-def register():
+def register(*, include_panels=True):
     if _registered:
         return
     try:
         for cls in _CLASSES:
+            if not include_panels and issubclass(cls, bpy.types.Panel):
+                continue
             bpy.utils.register_class(cls)
             _registered.append(cls)
         setattr(bpy.types.Scene, SETTINGS_NAME, PointerProperty(type=HSW_PG_review_grid))

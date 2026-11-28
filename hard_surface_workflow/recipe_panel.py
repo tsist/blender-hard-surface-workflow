@@ -159,13 +159,15 @@ class HSW_OT_geometry_audit(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def register():
+def register(*, include_panels=True):
     bpy.utils.register_class(HSW_OT_object_recipe)
     bpy.utils.register_class(HSW_OT_geometry_audit)
-    bpy.utils.register_class(HSW_PT_product_modeling)
+    if include_panels:
+        bpy.utils.register_class(HSW_PT_product_modeling)
 
 
 def unregister():
-    bpy.utils.unregister_class(HSW_PT_product_modeling)
+    if HSW_PT_product_modeling.is_registered:
+        bpy.utils.unregister_class(HSW_PT_product_modeling)
     bpy.utils.unregister_class(HSW_OT_geometry_audit)
     bpy.utils.unregister_class(HSW_OT_object_recipe)

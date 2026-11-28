@@ -56,6 +56,10 @@ def _request(context, managed):
     name = getattr(context.window_manager, _TEXT)
     document = bpy.data.texts.get(name)
     if document is None:
+        if not name and hasattr(context.scene, "hsw_workbench"):
+            from .workbench import sweep_parameters
+
+            return target, sweep_parameters(context)
         raise ValueError("请先选择保存 JSON 配方的文本数据块。")
     try:
         params = json.loads(document.as_string())
@@ -260,30 +264,34 @@ class HSW_PT_surface_sweep(bpy.types.Panel):
     bl_category = "Hard Surface"
 
     def draw(self, context):
-        layout = self.layout
-        active = context.active_object
-        if not _can_operate(context):
-            layout.label(text="请在对象模式下选择母壳或扫掠控件。")
+        if context.active_object is not None and _managed(context.active_object) is None:
+            self.layout.prop_search(context.window_manager, _TEXT, bpy.data, "texts")
+        draw_controls(self.layout, context)
+
+
+def draw_controls(layout, context):
+    active = context.active_object
+    if not _can_operate(context):
+        layout.label(text="请在对象模式下选择母壳或扫掠控件。")
+        return
+    managed, scope = _focus(context)
+    if managed is None:
+        if active.type != "MESH":
+            layout.label(text="请选择网格母壳。")
             return
-        managed, scope = _focus(context)
-        if managed is None:
-            if active.type != "MESH":
-                layout.label(text="请选择网格母壳。")
-                return
-            layout.prop_search(context.window_manager, _TEXT, bpy.data, "texts")
-        else:
-            layout.label(text=managed.name)
-            layout.label(text="移动命名站位以预览，确认后提交。")
-        state = _states.get(context.window.as_pointer())
-        current = state is not None and state.scope == scope
-        row = layout.row(align=True)
-        row.operator(HSW_OT_surface_sweep_preview.bl_idname, text="预览")
-        commit = row.row(align=True)
-        commit.enabled = current and state.state == "PREVIEW"
-        commit.operator(HSW_OT_surface_sweep_commit.bl_idname, text="提交")
-        row.operator(HSW_OT_surface_sweep_cancel.bl_idname, text="取消")
-        if current:
-            _draw_receipt(layout, state)
+    else:
+        layout.label(text=managed.name)
+        layout.label(text="移动命名站位以预览，确认后提交。")
+    state = _states.get(context.window.as_pointer())
+    current = state is not None and state.scope == scope
+    row = layout.row(align=True)
+    row.operator(HSW_OT_surface_sweep_preview.bl_idname, text="预览")
+    commit = row.row(align=True)
+    commit.enabled = current and state.state == "PREVIEW"
+    commit.operator(HSW_OT_surface_sweep_commit.bl_idname, text="提交")
+    row.operator(HSW_OT_surface_sweep_cancel.bl_idname, text="取消")
+    if current:
+        _draw_receipt(layout, state)
 
 
 def _draw_overlay():
@@ -457,9 +465,11 @@ _SAVE_HANDLERS = ((bpy.app.handlers.save_pre, _stage_committed_for_save),
                   (bpy.app.handlers.save_post_fail, _resume_after_save))
 
 
-def register():
+def register(*, include_panels=True):
     global _draw_handle
     for cls in _CLASSES:
+        if not include_panels and issubclass(cls, bpy.types.Panel):
+            continue
         bpy.utils.register_class(cls)
     setattr(bpy.types.WindowManager, _TEXT, StringProperty(
         name="扫掠 JSON 配方", options={"SKIP_SAVE"}, update=_text_changed))
@@ -488,4 +498,5 @@ def unregister():
     _clear_runtime()
     delattr(bpy.types.WindowManager, _TEXT)
     for cls in reversed(_CLASSES):
-        bpy.utils.unregister_class(cls)
+        if cls.is_registered:
+            bpy.utils.unregister_class(cls)

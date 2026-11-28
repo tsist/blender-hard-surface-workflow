@@ -3,9 +3,9 @@
 SUPPORTED_BLENDER = (5, 3, 0)
 
 bl_info = {
-    "name": "Hard Surface Workflow", "author": "Blender AI",
+    "name": "硬表面工作台", "author": "Blender AI",
     "version": (0, 3, 7), "blender": SUPPORTED_BLENDER,
-    "location": "View3D > Sidebar > Hard Surface", "category": "Mesh",
+    "location": "三维视口 > 侧栏 > H·硬面", "category": "Mesh",
 }
 _registered = []
 
@@ -13,21 +13,24 @@ _registered = []
 def require_supported_blender():
     import bpy
 
-    if tuple(bpy.app.version) != SUPPORTED_BLENDER:
-        raise RuntimeError("Hard Surface Workflow requires Blender 5.3.0")
+    if tuple(bpy.app.version) < SUPPORTED_BLENDER:
+        raise RuntimeError("Hard Surface Workflow requires Blender 5.3.0 or later")
 
 
 def register():
     require_supported_blender()
     from . import core, draw_tools, face_flow_panel, face_flow_reference_panel, panel, profiles, recipe_panel, reference_contour, review_grid, seat_tools, shell_tools, stack_panel
-    from . import surface_sweep_panel
+    from . import surface_sweep_panel, workbench
     if _registered:
         return
     try:
         for module in (core, face_flow_reference_panel, face_flow_panel, panel, shell_tools, seat_tools,
                        stack_panel, profiles, reference_contour, review_grid, recipe_panel, draw_tools,
-                       surface_sweep_panel):
-            module.register()
+                       surface_sweep_panel, workbench):
+            if module in (core, shell_tools, seat_tools, workbench):
+                module.register()
+            else:
+                module.register(include_panels=False)
             _registered.append(module)
     except Exception:
         unregister()

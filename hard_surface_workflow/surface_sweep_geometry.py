@@ -87,27 +87,36 @@ def _corner_points(station, before, here, after):
              station, False) for index in range(samples + 1)]
 
 
-def guide_samples(stations, pitch):
+def guide_samples(stations, pitch, closed=False):
     points = [Vector(station["position_mm"]) for station in stations]
-    for index, (before, after) in enumerate(zip(points, points[1:])):
+    segment_count = len(points) if closed else len(points) - 1
+    for index in range(segment_count):
+        before, after = points[index], points[(index + 1) % len(points)]
         if (after - before).length <= EPS:
-            raise ValueError(f"{stations[index]['name']} / {stations[index+1]['name']}: coincident stations")
-    chunks = [[(points[0], stations[0], True)]]
-    for index in range(1, len(stations)-1):
-        chunks.append(_corner_points(stations[index], *points[index-1:index+2]))
-    chunks.append([(points[-1], stations[-1], True)])
+            raise ValueError(f"{stations[index]['name']} / {stations[(index + 1) % len(points)]['name']}: coincident stations")
+    chunks = []
+    for index, station in enumerate(stations):
+        if closed or 0 < index < len(points) - 1:
+            chunk = _corner_points(station, points[index - 1], points[index], points[(index + 1) % len(points)])
+        else:
+            chunk = [(points[index], station, True)]
+        chunks.append(chunk)
     result = []
-    for index, chunk in enumerate(chunks):
+    for index in range(len(chunks) + int(closed)):
+        current = index % len(chunks)
+        previous_index = current - 1
+        chunk = chunks[current]
         if result:
             previous = result[-1][0]
             reach = chunk[0][0] - previous
-            if reach.dot((points[index] - points[index-1]).normalized()) <= EPS:
-                raise ValueError(f"{stations[index-1]['name']} / {stations[index]['name']}: rounded sections overlap")
+            label = f"{stations[previous_index]['name']} / {stations[current]['name']}"
+            if reach.dot((points[current] - points[previous_index]).normalized()) <= EPS:
+                raise ValueError(f"{label}: rounded sections overlap")
             count = max(1, math.ceil(reach.length / pitch))
-            label = f"{stations[index-1]['name']} / {stations[index]['name']}"
             result.extend((previous + (step / count) * reach, label, None) for step in range(1, count))
-        result.extend((point, station["name"], station if is_node else None)
-                      for point, station, is_node in chunk)
+        if index < len(chunks):
+            result.extend((point, station["name"], station if is_node else None)
+                          for point, station, is_node in chunk)
     if len(result) > 1024:
         raise ValueError("The swept path exceeds 1024 samples; split the run or increase sampling distance")
     return result
@@ -131,6 +140,12 @@ def path_hits(guide, source, recipe, direction, outward, min_cos):
                 raise ValueError(f"{previous} → {label}: discontinuous surface between faces "
                                  f"{last_polygon} and {polygon} (step {step:.6g} mm)")
         hits.append((location, normal, polygon, distance, label, control))
+    if recipe.get("closed_loop"):
+        first, last = hits[0], hits[-1]
+        step = (first[0] - last[0]).length
+        if (step <= EPS or step > recipe["max_jump_mm"] or islands[first[2]] != islands[last[2]]
+                or first[1].dot(last[1]) < min_cos):
+            raise ValueError(f"{last[4]} → {first[4]}: discontinuous surface across the closed loop")
     return hits
 
 
@@ -154,16 +169,21 @@ def _miter_spans(hits, recipe):
     half = profile.get("width_mm", profile.get("outer_diameter_mm")) / 2
     named = {station["name"] for station in recipe["stations"]}
     omit = set()
-    for index, (point, _, _, _, label, control) in enumerate(hits[1:-1], 1):
+    closed = recipe.get("closed_loop", False)
+    active = range(len(hits)) if closed else range(1, len(hits) - 1)
+    for index in active:
+        point, _, _, _, label, control = hits[index]
         if not control or control["corner"] != "MITER":
             continue
         incoming = (point - hits[index-1][0]).normalized()
-        outgoing = (hits[index+1][0] - point).normalized()
+        outgoing = (hits[(index+1) % len(hits)][0] - point).normalized()
         turn = incoming.angle(outgoing)
         setback = half * math.tan(min(turn, math.radians(control["miter_limit_deg"])) / 2)
         for sign in (-1, 1):
             previous, distance = point, 0.0
-            for j in range(index+sign, len(hits) if sign > 0 else -1, sign):
+            stop = index + len(hits) * sign if closed else len(hits) if sign > 0 else -1
+            for i in range(index + sign, stop, sign):
+                j = i % len(hits)
                 location = hits[j][0]
                 distance += (location - previous).length
                 if distance > setback + EPS:
@@ -179,9 +199,10 @@ def sweep_rings(hits, recipe):
     outer_profile, inner_profile = profile_section(recipe)
     outer, inner, diagnostics = [], [], []
     max_error = 0.0
+    closed = recipe.get("closed_loop", False)
     for index, (point, normal, polygon, distance, label, control) in enumerate(hits):
-        previous = hits[max(0, index-1)][0]
-        following = hits[min(len(hits)-1, index+1)][0]
+        previous = hits[index-1 if closed else max(0, index-1)][0]
+        following = hits[(index+1) % len(hits) if closed else min(len(hits)-1, index+1)][0]
         inbound = (point - previous).normalized()
         outbound = (following - point).normalized()
         tangent = (inbound + outbound).normalized()
@@ -212,6 +233,8 @@ def sweep_rings(hits, recipe):
                             "position_mm": list(point), "ray_mm": distance, "up": list(up),
                             "tangent": list(tangent), "miter_scale": lateral,
                             "width_projection": section_projection})
+    if closed and Vector(diagnostics[-1]["up"]).dot(Vector(diagnostics[0]["up"])) <= 0:
+        raise ValueError("The section frame flips across the closed loop")
     return outer, inner, diagnostics, max_error
 
 
@@ -245,15 +268,20 @@ def _width_and_height(outer, inner, diagnostics):
     return {name: [minima[name], maxima[name]] for name in minima}
 
 
-def _surfaces(outer, inner):
+def _surfaces(outer, inner, closed=False):
     n = len(outer[0])
     total = n * len(outer)
     outer_faces = []
-    for ring in range(len(outer)-1):
+    for ring in range(len(outer) - (not closed)):
+        next_ring = (ring + 1) % len(outer)
         for index in range(n):
             a = ring * n + index
-            b = ring * n + (index+1) % n
-            outer_faces.append((a,b,b+n,a+n))
+            next_index = (index+1) % n
+            b = ring * n + next_index
+            outer_faces.append((a, b, next_ring * n + next_index, next_ring * n + index))
+    if closed:
+        inner_faces = [tuple(index + total for index in reversed(face)) for face in outer_faces] if inner else []
+        return outer_faces + inner_faces
     # Make end closures directly so the live output always has the intended section.
     if not inner:
         return outer_faces + [tuple(reversed(range(n))), tuple(range(total - n, total))]
@@ -276,7 +304,8 @@ def _clearance(outer, diagnostics, source, recipe):
     tree = source[0]
     is_pipe = recipe["profile"]["type"] == "PIPE"
     minimum, maximum_error = math.inf, 0.0
-    for i, (first, second) in enumerate(zip(outer, outer[1:])):
+    next_rings = outer[1:] + outer[:1] if recipe.get("closed_loop") else outer[1:]
+    for i, (first, second) in enumerate(zip(outer, next_rings)):
         label = diagnostics[i]["station"]
         # Sample the same triangulated strips as used in the explicit collision pass.
         for span in (0.0, .25, .5, .75, 1.0):
@@ -331,7 +360,8 @@ def solve(target, recipe):
     outward = Vector(recipe["outward_normal"])
     min_cos = math.cos(math.radians(recipe["max_normal_angle_deg"]))
     source = target_geometry(target, direction, outward, min_cos)
-    guide = guide_samples(recipe["stations"], recipe["sampling_mm"])
+    closed = recipe.get("closed_loop", False)
+    guide = guide_samples(recipe["stations"], recipe["sampling_mm"], closed)
     hits = _miter_spans(path_hits(guide, source, recipe, direction, outward, min_cos), recipe)
     outer, inner, diagnostics, dimension_error = sweep_rings(hits, recipe)
     sizes = _width_and_height(outer, inner, diagnostics)
@@ -343,7 +373,7 @@ def solve(target, recipe):
                                                for name, limits in sizes.items() for value in limits))
     if dimension_error > recipe["dimensional_tolerance_mm"]:
         raise ValueError(f"Section sampling exceeds the dimensional tolerance ({dimension_error:.6g} mm)")
-    faces = _surfaces(outer, inner)
+    faces = _surfaces(outer, inner, closed)
     vertices = [point for ring in outer + inner for point in ring]
     clearance, gap_error = _clearance(outer, diagnostics, source, recipe)
     _check_crossings(vertices, faces, source, diagnostics, len(outer[0]))
@@ -351,4 +381,5 @@ def solve(target, recipe):
             "report": {"stations": diagnostics, "min_clearance_mm": clearance, "gap_error_mm": gap_error,
                        "dimension_error_mm": dimension_error, "self_intersections": 0, "shell_intersections": 0,
                        "measured_dimensions_mm": sizes,
-                       "ring_count": len(outer), "profile_count": len(outer[0]), "has_inner_wall": bool(inner)}}
+                       "ring_count": len(outer), "profile_count": len(outer[0]), "has_inner_wall": bool(inner),
+                       "closed_loop": closed}}

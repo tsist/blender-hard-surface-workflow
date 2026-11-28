@@ -9,15 +9,57 @@ metadata:
 
 本技能属于 [建模部门](https://github.com/tsist/blender-ai-workflow/blob/main/skills/blender-work-methodology/references/departments/modeling.md)，负责把参考图和结构需求变成比例准确、分件合理、面流顺滑、留足改型余地的可编辑硬表面白模。硬表面好不好改、高光顺不顺，八成在动第一条边之前就已经决定：先把零件怎么拆、每件走哪条路线、怎么起坯定死，再上控制笼和修改器栈。
 
-按所用 Blender 和扩展版本检查工具入口。使用配套 `blenderctl` 时，从该版本的帮助核对可用的后台写入、几何审计和预检动作。下文的贴面扫掠可以在 Blender 面板中直接完成。
+所有已保存 `.blend` 的后台读写、几何审计与冷重开都通过公共入口 `blenderctl` 完成，查当前工具入口先运行：
+
+```powershell
+$ctl = './blenderctl.ps1'
+& $ctl discover --product hard-surface
+& $ctl model flow-tools
+```
 
 ## 用命名站位做贴面扫掠
 
-Hard Surface Workflow 0.3.7 在 Windows Blender 5.3.0（验收 build `02f0899d78e3`）上提供 `surface_sweep`。给同一安装面的射线起点、截面和净空后，工具会生成独立胶条、饰条或有壁厚的开口圆管。站位采用世界毫米，按走向命名。锁定首尾及局改边界，在锁站附近保留固定切向。
+Hard Surface Workflow `0.3.7` 的 `surface_sweep` 使用 Windows Blender `5.3.0`（build `02f0899d78e3`）。由命名站位、投影方向和截面尺寸在求值母壳上生成独立网格，适合胶条、止口和空心管路。先确认投影在同一安装侧和连通表面上。沿路径检查斜接宽度、圆弯空间、净空和碰撞，遇到射线漏击、错面、跨岛、折弯重叠或超公差，先修正站位、投影方向或截面。
 
-对象模式选择母壳，在 Blender Text Editor 建立配方并在 **N → Hard Surface → 贴面扫掠** 选择该 Text。预览后核对截面与净空，再提交。需要改型时，选择一个未锁定的命名 Empty，移动后检查候选线框。提交后保留新站位，取消则恢复已提交位置。 [逐步复现、参数与验收](references/surface-sweep.md) · [可直接粘贴的矩形配方](references/surface-sweep-example.json)
+- 工程按 `1 BU = 1 m` 设置。配方站位是**世界毫米**，按实际顺序命名，锁定首尾和局改边界。锁站两侧保留共线的入段与出段，保护区外的截面坐标和采样布局需要一致。`STRAIGHT` 用于无转角站，`ROUND` 给 `radius_mm`，`MITER` 给 `miter_limit_deg`。根据母壳求值表面的法向填写 `outward_normal`，用 `ray_direction` 指向该安装侧。
+- `RECTANGLE` 给宽高。空心 `PIPE` 给 `outer_diameter_mm`、`wall_mm` 和可选的 `sides`，通过内外壁和端口环面保留通孔。`gap_mm` 是目标间隙，`min_clearance_mm` 是可单独设定的净空下限，`gap_tolerance_mm` 约束实际间隙偏差。
+- 初建时在 Blender 文本编辑器新建 Text，填入配方内层 `params` 的 JSON。对象模式选母壳，在 `N → Hard Surface → 贴面扫掠` 选 Text 并点「预览」，看线框、宽高或内外径、壁厚和最小净空后点「提交」。改型时选已提交部件或其命名 Empty，只拖一个未锁站位，再预览并确认提交。「取消」恢复上次提交的控件位置。
+- 后台查询用 `model flow-tools --tool surface_sweep`，纯预览用 `model inspect --surface-sweep`，提交用 `model prepare` 或保存工程的 `model panel-controls`。具体命令见 [公共 CLI 的贴面扫掠入口](https://github.com/tsist/blenderctl/blob/main/skills/blender-cli/SKILL.md#贴面扫掠的只读预览与提交)。
 
-有相应动作的 CLI 版本也可使用同一配方，预检后用回执签名绑定提交。按已安装版本的帮助确认入口。
+下面是服务盖矩形胶条的 `{object, params}` 初建请求。它适用于已验收样例的母壳坐标系，新工程应通过实际剖面和装配尺寸重定站位。
+
+```json
+{
+  "object": "SERVICE_COVER_GASKET | parent shell",
+  "params": {
+    "name": "SERVICE_COVER_GASKET | edit",
+    "stations": [
+      {"name":"Inlet end","position_mm":[-24,-13,36],"locked":true,"corner":"STRAIGHT"},
+      {"name":"Left lock","position_mm":[-17,-13,36],"locked":true,"corner":"STRAIGHT"},
+      {"name":"Left lock frame","position_mm":[-15,-13,36],"locked":false,"corner":"STRAIGHT"},
+      {"name":"Left tangent keeper","position_mm":[-11,-13,36],"locked":false,"corner":"ROUND","radius_mm":6},
+      {"name":"Editable elbow","position_mm":[-4,-8,36],"locked":false,"corner":"ROUND","radius_mm":6},
+      {"name":"Right tangent keeper","position_mm":[6,-10,36],"locked":false,"corner":"ROUND","radius_mm":6},
+      {"name":"Right lock frame","position_mm":[10,-10,36],"locked":false,"corner":"STRAIGHT"},
+      {"name":"Right lock","position_mm":[12,-10,36],"locked":true,"corner":"STRAIGHT"},
+      {"name":"Outlet end","position_mm":[19,-10,36],"locked":true,"corner":"STRAIGHT"}
+    ],
+    "ray_direction": [0,0,-1],
+    "outward_normal": [0,0,1],
+    "max_distance_mm": 80,
+    "max_jump_mm": 4,
+    "max_normal_angle_deg": 45,
+    "sampling_mm": 1.5,
+    "profile": {"type":"RECTANGLE","width_mm":4,"height_mm":2},
+    "gap_mm": 0.07,
+    "min_clearance_mm": 0.04,
+    "dimensional_tolerance_mm": 0.10,
+    "gap_tolerance_mm": 0.15
+  }
+}
+```
+
+验收时冷开新副本，查 L0/L1/L2 实体叠加线框、双向条光和实剖尺寸。局改前后比较锁区外截面，包括管件内壁，并核对通孔及端口环面。此动作交付独立扫掠件，壳体切分、贴面切刀和放样起坯走各自工序。 [L2 成品评分](<work/audit/<batch>/>) · [独立冷开实剖](<work/audit/<batch>/>) · [公共 CLI 复跑](<work/audit/<batch>/>)
 
 ## 怎么做
 
@@ -100,7 +142,6 @@ Hard Surface Workflow 0.3.7 在 Windows Blender 5.3.0（验收 build `02f0899d78
 
 ## 参考
 
-- [贴面扫掠](references/surface-sweep.md) — 命名站位、截面、净空、视口提交和局改
 - [建模计划与资产分件](references/planning-and-part-breakdown.md) — 分级计划门槛、`plan.md` 模板、五级分件判据、起坯三路线、大纲装配树与公倍数分段
 - [控制笼布线与卡线](references/topology-and-support-loops.md) — 全四边面流、两族控制线、卡线距与变宽圆角、极点退让、减线与渐消棱
 - [曲面开孔、相贯与翻边](references/cutouts-and-flanges.md) — 柱面/双曲开孔、斜交相贯、翻边内偏净空、跨折凹槽与展开/代理成形
