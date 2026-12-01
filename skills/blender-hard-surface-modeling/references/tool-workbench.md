@@ -13,6 +13,7 @@ $ctl = './blenderctl.ps1'
 # 列出全部网格工具与对象/修改器工具 ID，或查单个工具的完整字段
 & $ctl model flow-tools
 & $ctl model flow-tools --tool native.bevel
+& $ctl model flow-tools --tool native.loop_cut_slide
 
 # 分别查看三大只读检查入口的请求 JSON 规范
 & $ctl model flow-tools --face-flow
@@ -27,9 +28,15 @@ $ctl = './blenderctl.ps1'
 | **配准参考与建基准** | Image Empty 正交锁轴、3D 游标、自定义变换坐标系 | **Reference Contours / 可编辑工作平面**：`reference_contour`（提取正交外轮廓）、`profile_work_plane_create/update`（面/边正交工作平面）、`section_surface`（具名截面搭四边母面）、`surface_project_path`（向求值母面投射 3D 路径） | 工作平面保持无缩放、无剪切正交标架；修改控制笼后同步核对依赖面/边索引 |
 | **精准选区与保护区** | 原生环选（`Alt+左键`）、边环（`Ctrl+Alt+左键`）、原生选区历史 | **编辑模式 → 选择 → 硬表面选取**：支持 `edge_loop`、`edge_ring`、`vertex_loop`、`face_loop`、坐标范围 `box` 与显式索引；批处理用 `protect` 选择器锁点/边/面 | 先在单对象编辑模式切到目标域并转视角看背面高亮；GUI 环选优先用原生环选或「硬表面选取」菜单确认实选结果；需要同时锁定边连接或面归属时，在磁盘请求里明示 `EDGE`/`FACE` 保护选择器 |
 | **对齐、圆化与理线** | `S+轴+0` 压平、`G+G` Edge Slide、原生 Circularize / Space Evenly / Flatten | **工作台对齐与理线**：`align.axis/plane/reference`、`mesh.snap_symmetry`、内置 `looptools.circle/space/curve/flatten/relax`、内置 `edgeflow.set_flow/set_curve/set_linear/set_vertex_curve`、`looptools.gstretch`（沿标线拉伸） | 曲面整圆关闭 `Flatten`；`Set Flow` 与 `Relax` 选中拓扑干净的一小段并固定两端，避免压薄壁厚或拉扁孔径 |
-| **切面、卡线、翻边与开孔** | 环切（`Ctrl+R`）、刀切（`K`）、内插（`I`）、倒角（`Ctrl+B`）、区域挤出（`Alt+E`）、`Grid Fill`、`Bridge Edge Loops` | **工作台网格成形**：`native.loop_cut_slide`、`native.split_face`（凸平面单面拆面）、`native.inset`、`native.bevel`、`native.flange`（沿开边逐站挤翻边）、`edit_mesh_tools.offset_edges`、`native.grid_fill`、`native.bridge`、`patch.quad_grid`、`form.hole/recess/push_pull/lathe` | 跨多面斜切直接用原生 Knife；`vertex.connect` 用于建开放连边，切既有面用 `native.split_face` 或原生 `J`/`K`；跨折面凹槽与翻边分段沿局部方向挤出，不用平均法向整段压入；`form.recess` 逐面沉孔走区域模式或原生内插+挤出 |
+| **切面、卡线、翻边与开孔** | 环切（`Ctrl+R`）、刀切（`K`）、内插（`I`）、倒角（`Ctrl+B`）、区域挤出（`Alt+E`）、`Grid Fill`、`Bridge Edge Loops` | **工作台网格成形**：`native.loop_cut_slide`（视口 **Alt+R** 或签名 CLI）、`native.split_face`（凸平面单面拆面）、`native.inset`、`native.bevel`、`native.flange`（沿开边逐站挤翻边）、`edit_mesh_tools.offset_edges`、`native.grid_fill`、`native.bridge`、`patch.quad_grid`、`form.hole/recess/push_pull/lathe` | 四边面带卡线见[工作台环切](#用工作台环切卡线)。跨多面斜切直接用原生 Knife；`vertex.connect` 用于建开放连边，切既有面用 `native.split_face` 或原生 `J`/`K`；跨折面凹槽与翻边分段沿局部方向挤出，不用平均法向整段压入；`form.recess` 逐面沉孔走区域模式或原生内插+挤出 |
 | **可换刀体、分件与承座** | 原生 `P` 分离、实时 `Boolean` 修改器 | **刀体、分件与局部返修**：`profile_dimension_create/resize`（圆/槽/多边形尺寸刀体）、`surface_path_cutter`（闭合 3D 轮廓棱柱刀）、`boolean_batch/rebind/slice/consumers`、`shell_extract`、`shell_panel_seat/resize`（缓弧面共边盖板与承座）、`fillet_strip_refit`（重定已应用圆角宽）、`boolean_seam_cleanup` | 换刀或改共用刀前先跑 `boolean_consumers` 核对所有受影响零件；`shell_panel_seat` 适用于无折叠的局部高度场开口，跨折深翻边直接手建四边返边 |
 | **修改器栈与阵列回转** | 属性面板原生修改器栈（Mirror / Solidify / Bevel / SubD / Array / Screw / Shrinkwrap / Weighted Normal / Data Transfer） | **Editable Modifier Stack**：`stack_snapshot/add/update/toggle/reorder`、`array_linear`、`array_radial`、`revolve` | 改径向阵列份数时同步更新 Empty 旋转步角（`360° / Count`）；用 `stack_snapshot` 在大改前记录当前栈序与开关状态 |
+
+### 用工作台环切卡线
+
+在单目标编辑模式下按 **Alt+R**，也可从边菜单或侧栏「面流」启动。悬停预览，左键落刀后继续，滚轮调 1–32 条。按住 **Ctrl** 居中、**Shift** 等距，**F** 换参照侧，**Alt** 临时保形或 **P** 切换保形。中键导航，**Esc** 或右键结束。模拟三键鼠标启用时用 **P** 切换保形。已落线按 Blender 的撤销逐次回退。
+
+从已存盘的 Blender 5.3 对象模式工作副本开始。请求指定 `object` 和 `seed_face` 可查询方向边，也可以用世界射线拾取可见控制笼。核对完整面带和预览落点后提交返回的请求，用 `output_selector` 在重开候选中回选新边。隐藏面、非四边面、非流形或窄带放不下会拒绝本次操作。保形用相邻边估算新增点的曲率，细分外形、壁厚和装配间隙依照目标用途复核。[签名 CLI](https://github.com/tsist/blenderctl/blob/main/skills/blender-cli/references/loop-cut.md) · [发行说明](../../../README.md#loop-cut)
 
 ## 二、三大只读检查入口
 

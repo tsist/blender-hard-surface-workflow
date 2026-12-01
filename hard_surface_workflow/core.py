@@ -389,6 +389,11 @@ def execute(obj, tool, selector, params=None, repeat=1, protect=None, allow_expa
         _mode('OBJECT')
         coords_only = (tool.startswith(('looptools.', 'edgeflow.', 'align.')) or spec.get('coordinates_only',False)) and final_hash == selected['topology_sha256']
         _commit(obj, source, stage, coords_only)
+    if tool == 'native.loop_cut_slide':
+        results[0]['output_selector'] = {
+            'kind': 'indices', 'domain': 'EDGE', 'indices': results[0]['cut_edges'],
+            'topology_sha256': final_hash,
+        }
     return {'tool':tool, 'status':'FINISHED', 'selection':selected, 'repeat':repeat, 'parameters':params,
             'effective_parameters':effective, 'protected_vertices':len(pins), 'allow_expansion':allow_expansion,
             'moved_source_vertices':len(moved), 'moved_source_indices_first_512':moved[:512],

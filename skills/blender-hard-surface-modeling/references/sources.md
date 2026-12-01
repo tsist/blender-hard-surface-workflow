@@ -24,7 +24,8 @@
 
 ## 二、本地插件、CLI 契约与共享 Wiki
 
-- **Hard Surface Workflow 插件源码与目录**：`tools/hard_surface_workflow_addon/catalog.json`（完整 62 项网格工具与 27 项对象/修改器工具定义）、`deliveries/hard-surface-workflow-0.3.6/README.md`
+- **Hard Surface Workflow 插件目录**。从工作区用 `blenderctl discover --product hard-surface --actions` 核实际版本与动作，`model flow-tools` 给出参数定义。[62 项网格与 28 项对象或修改器工具](../../../hard_surface_workflow/catalog.json) · [0.3.8 环切](../../../README.md#loop-cut)
+- **环切工作流参考**。作者演示提供光标单击落线、保形与多环模式的对照。Loopkut、Fast Loop 和 EdgeFlow 分别提供可查的光标预览、环切与切后随形实现。[Loop Cut Pro 1.5](https://superhivemarket.com/products/loop-cut-pro/docs/) · [Loopkut](https://extensions.blender.org/add-ons/loopkut/) · [Fast Loop](https://github.com/Jrome90/Fast-Loop) · [EdgeFlow](https://github.com/BenjaminSauder/EdgeFlow)
 - **公共 CLI 会话与预览契约**：`docs/cli/workflows/session-and-preview.md`
 - **协作技能**：
   - [blender-work-methodology](https://github.com/tsist/blender-ai-workflow/blob/main/skills/blender-work-methodology/SKILL.md) 与 [建模部门卡](https://github.com/tsist/blender-ai-workflow/blob/main/skills/blender-work-methodology/references/departments/modeling.md)

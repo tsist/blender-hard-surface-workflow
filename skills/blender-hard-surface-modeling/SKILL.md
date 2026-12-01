@@ -2,7 +2,7 @@
 name: blender-hard-surface-modeling
 description: 在 Blender 中规划硬表面建模方案、按制造与装配逻辑拆分零件，并通过全四边控制笼或加权法线中模完成可编辑硬表面白模。接到工业产品、家电、工具、机械装备、载具或精确装配壳体的从零建模、外部候选重建与局部返修时使用。
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # Blender 硬表面建模
@@ -16,6 +16,10 @@ $ctl = './blenderctl.ps1'
 & $ctl discover --product hard-surface
 & $ctl model flow-tools
 ```
+
+## 用工作台插入环线
+
+Hard Surface Workflow 0.3.8 的 `native.loop_cut_slide` 从种子四边面的有向边出发，一次插入 1–32 条开放或闭合环线。渐缩壳体留等宽边距用 `even`，从另一侧量用 `flip`，均分整条种子边用 `center`。等距且未居中时，均分参照侧到光标之间的距离。启用 `preserve_shape` 后读取 `fallbacks`，依赖既有细分轮廓或紧配公差时在目标档位看同位截面。视口按 **Alt+R** 连续落线，后台从 `discover --product hard-surface --actions` 查询当前入口，按预览、签名提交和回选推进。[视口与工艺](references/tool-workbench.md#用工作台环切卡线) · [公共 CLI 参数](https://github.com/tsist/blenderctl/blob/main/skills/blender-cli/references/loop-cut.md)
 
 ## 用命名站位做贴面扫掠
 

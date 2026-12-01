@@ -13,7 +13,7 @@ from bpy.props import (
 from bpy_extras.io_utils import ExportHelper
 
 from . import (
-    draw_tools, face_flow_panel, face_flow_reference_panel, profiles, recipe_panel,
+    draw_tools, face_flow_panel, face_flow_reference_panel, loop_cut_modal, profiles, recipe_panel,
     reference_contour, review_grid, stack_panel, surface_sweep, surface_sweep_panel,
     workbench_worker,
 )
@@ -345,6 +345,10 @@ def _draw_flow(layout, context, state, advanced):
     row = layout.row(align=True)
     row.operator("hsw.face_flow_wire", text="启用线框叠加")
     row.operator("hsw.face_flow_clear", text="清除检查标记")
+    if context.mode == "EDIT_MESH":
+        row = layout.row()
+        row.operator_context = "INVOKE_DEFAULT"
+        row.operator(loop_cut_modal.OPERATOR, icon="EDGESEL")
     sweep = _section(layout, "sweep", "贴面扫掠", "surface_sweep", closed=False)
     if sweep is not None:
         _draw_sweep(sweep, context, state, advanced=advanced)

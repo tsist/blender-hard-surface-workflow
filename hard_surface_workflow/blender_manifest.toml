@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "hard_surface_workflow"
-version = "0.3.7"
+version = "0.3.8"
 name = "硬表面工作台"
 tagline = "布尔切刀、贴面扫掠、面流和修改器栈"
 maintainer = "Blender AI"
