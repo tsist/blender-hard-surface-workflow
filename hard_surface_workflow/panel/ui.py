@@ -417,7 +417,7 @@ def _draw_run(layout, context, settings):
 def _draw_main(layout, context):
     settings = _panel_settings(context)
     if settings is None:
-        layout.label(text="Hard Surface 面板状态未初始化。", icon="ERROR")
+        layout.label(text="硬表面工作台尚未初始化。", icon="ERROR")
         return
     _draw_status(layout, settings)
     _draw_catalog_error(layout)
@@ -537,9 +537,11 @@ CLASSES = (
 _menu_registered = False
 
 
-def register():
+def register(*, include_panels=True):
     global _menu_registered
     for cls in CLASSES:
+        if not include_panels and issubclass(cls, bpy.types.Panel):
+            continue
         existing = getattr(bpy.types, cls.__name__, None)
         if existing is not None:
             state._unregister_class(existing)

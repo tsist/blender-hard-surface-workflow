@@ -33,7 +33,11 @@ def installed_extension():
     require(package.is_relative_to(profile), f"Loaded extension outside the isolated profile: {package}")
     with package.with_name("blender_manifest.toml").open("rb") as stream:
         version = tomllib.load(stream).get("version")
-    require(version == "0.3.5", f"Expected extension version 0.3.5, found {version!r}")
+    # Bind this source checkout to the installed release, without hard-coding an obsolete version.
+    source_manifest = Path(__file__).resolve().parents[1] / "hard_surface_workflow" / "blender_manifest.toml"
+    with source_manifest.open("rb") as stream:
+        expected = tomllib.load(stream)["version"]
+    require(version == expected, f"Expected extension version {expected}, found {version!r}")
     require(hasattr(bpy.types.Scene, "hsw_settings"), "Hard Surface scene settings are not registered")
     print(f"Registered {MODULE} {version} (Blender {bpy.app.version_string})")
 

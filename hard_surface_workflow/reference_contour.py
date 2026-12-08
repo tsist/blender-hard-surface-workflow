@@ -384,6 +384,9 @@ def _create(image, settings, points, transform, calibration, image_origin, image
         if made_collection:
             collection = bpy.data.collections.new(collection_name)
             bpy.context.scene.collection.children.link(collection)
+            from .appearance import theme_collection
+
+            theme_collection(collection)
         data = bpy.data.curves.new(name, "CURVE")
         data.dimensions = "3D"
         spline = data.splines.new("POLY")
@@ -452,32 +455,32 @@ def execute(obj, tool, params):
 
 class HSW_OT_reference_contour(bpy.types.Operator):
     bl_idname = "hard_surface.reference_contour"
-    bl_label = "Import Reference Contour"
+    bl_label = "从参考图生成轮廓"
     bl_options = {"REGISTER", "UNDO"}
 
-    image: StringProperty(name="Image", subtype="FILE_PATH")
-    name: StringProperty(name="Guide name", default="Reference Contour")
-    view: EnumProperty(name="View", items=[(axis, axis.title(), "") for axis in VIEWS])
-    width: FloatProperty(name="Width (BU)", default=100, min=0)
-    height: FloatProperty(name="Height (BU)", default=0, min=0)
-    center: FloatVectorProperty(name="Anchor world", size=3)
-    anchor: FloatVectorProperty(name="Anchor in image", size=2, default=(0.5, 0.5), min=0, max=1)
-    flip: BoolVectorProperty(name="Flip H / V", size=2)
-    use_anchor_object: BoolProperty(name="Offset relative to active object", default=False)
-    background: EnumProperty(name="Background", items=[(mode, mode.title(), "") for mode in BACKGROUNDS])
-    custom_threshold: BoolProperty(name="Manual threshold")
-    threshold: FloatProperty(name="Threshold", default=0.5, min=0.001, max=1)
-    use_roi: BoolProperty(name="Limit image region")
-    roi: FloatVectorProperty(name="ROI L, T, R, B", size=4, default=(0, 0, 1, 1), min=0, max=1)
-    use_seed: BoolProperty(name="Choose component by seed")
-    seed: FloatVectorProperty(name="Seed from top left", size=2, default=(0.5, 0.5), min=0, max=1)
-    use_calibration_rect: BoolProperty(name="Use known calibration rectangle")
-    calibration_rect: FloatVectorProperty(name="Calibration L, T, R, B (px)", size=4, min=0)
-    bridge: IntProperty(name="Close gaps (px)", min=0, max=8)
-    simplify: FloatProperty(name="Simplify (px)", default=1.5, min=0, max=100)
-    show_image: BoolProperty(name="Add aligned image", default=False)
-    pack_image: BoolProperty(name="Pack image", default=True)
-    advanced: BoolProperty(name="Calibration and mask options")
+    image: StringProperty(name="参考图", subtype="FILE_PATH")
+    name: StringProperty(name="引导线名称", default="Reference Contour")
+    view: EnumProperty(name="正交方向", items=[(axis, axis.title(), "") for axis in VIEWS])
+    width: FloatProperty(name="宽度", default=100, min=0)
+    height: FloatProperty(name="高度", default=0, min=0)
+    center: FloatVectorProperty(name="世界锚点", size=3)
+    anchor: FloatVectorProperty(name="图内锚点", size=2, default=(0.5, 0.5), min=0, max=1)
+    flip: BoolVectorProperty(name="水平与垂直翻转", size=2)
+    use_anchor_object: BoolProperty(name="相对于活动物体偏移", default=False)
+    background: EnumProperty(name="背景类型", items=[(mode, mode.title(), "") for mode in BACKGROUNDS])
+    custom_threshold: BoolProperty(name="自定提取阈值")
+    threshold: FloatProperty(name="阈值", default=0.5, min=0.001, max=1)
+    use_roi: BoolProperty(name="限制解析区域")
+    roi: FloatVectorProperty(name="区域左、上、右、下", size=4, default=(0, 0, 1, 1), min=0, max=1)
+    use_seed: BoolProperty(name="按种子选择连通区域")
+    seed: FloatVectorProperty(name="左上原点种子坐标", size=2, default=(0.5, 0.5), min=0, max=1)
+    use_calibration_rect: BoolProperty(name="使用标定矩形")
+    calibration_rect: FloatVectorProperty(name="标定矩形左、上、右、下（像素）", size=4, min=0)
+    bridge: IntProperty(name="闭合缺口（像素）", min=0, max=8)
+    simplify: FloatProperty(name="简化误差（像素）", default=1.5, min=0, max=100)
+    show_image: BoolProperty(name="一并显示对齐图像", default=False)
+    pack_image: BoolProperty(name="将图像打包进工程", default=True)
+    advanced: BoolProperty(name="标定与遮罩设置")
 
     def invoke(self, context, _event):
         return context.window_manager.invoke_props_dialog(self, width=440)
@@ -490,7 +493,7 @@ class HSW_OT_reference_contour(bpy.types.Operator):
         row = layout.row(align=True)
         row.prop(self, "width")
         row.prop(self, "height")
-        layout.label(text="Use zero for one dimension to retain image proportions")
+        layout.label(text="宽高任选一项填 0，保持原图比例")
         layout.prop(self, "center")
         layout.prop(self, "show_image")
         if self.show_image:
@@ -532,7 +535,7 @@ class HSW_OT_reference_contour(bpy.types.Operator):
 
 
 class HSW_PT_reference_contour(bpy.types.Panel):
-    bl_label = "Reference Contours"
+    bl_label = "参考图轮廓"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Hard Surface"
@@ -544,10 +547,12 @@ class HSW_PT_reference_contour(bpy.types.Panel):
 _CLASSES = (HSW_OT_reference_contour, HSW_PT_reference_contour)
 
 
-def register():
+def register(*, include_panels=True):
     registered = []
     try:
         for cls in _CLASSES:
+            if not include_panels and issubclass(cls, bpy.types.Panel):
+                continue
             if not cls.is_registered:
                 bpy.utils.register_class(cls)
                 registered.append(cls)

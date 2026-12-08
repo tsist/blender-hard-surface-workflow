@@ -35,8 +35,7 @@ _NATIVE_OPERATORS = {
     "looptools.curve": "mesh.curve_edge_loops_between_selected",
     "looptools.gstretch": "mesh.fit_edge_loops_to_annotation",
 }
-_NATIVE_VERSION = (5, 3, 0)
-_NATIVE_BUILD = b"02f0899d78e3"
+from .host_compat import is_supported_host
 _ALIASES = {
     "looptools.bridge": "Bridge",
     "looptools.loft": "Loft",
@@ -421,7 +420,7 @@ def _active_mesh(context):
 def _native_available(tool):
     """Allow automatic routing on the build verified against LoopTools 4.7.7."""
     identifier = _NATIVE_OPERATORS.get(tool)
-    if identifier is None or bpy.app.version != _NATIVE_VERSION or bpy.app.build_hash != _NATIVE_BUILD:
+    if identifier is None or not is_supported_host(bpy.app.version):
         return False
     namespace, short_name = identifier.split(".", 1)
     try:

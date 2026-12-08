@@ -9,42 +9,47 @@ from bpy.props import IntProperty, StringProperty
 from . import stack_tools
 
 
-NATIVE_ITEMS = [(kind, kind.replace("_", " ").title(), "")
-                for kind in stack_tools.NATIVE if kind != "BOOLEAN"]
+_MODIFIER_LABELS = {
+    "BEVEL": "倒角", "SOLIDIFY": "实体化", "MIRROR": "镜像", "SUBSURF": "细分曲面",
+    "ARRAY": "阵列", "SCREW": "螺旋回转", "WELD": "焊接", "WEIGHTED_NORMAL": "加权法线",
+    "SHRINKWRAP": "收缩包裹", "LATTICE": "晶格", "SIMPLE_DEFORM": "简易变形", "CURVE": "曲线变形",
+    "DECIMATE": "减面", "TRIANGULATE": "三角化", "DATA_TRANSFER": "传递数据",
+}
+NATIVE_ITEMS = [(kind, _MODIFIER_LABELS.get(kind, kind), "") for kind in stack_tools.NATIVE if kind != "BOOLEAN"]
 AXES = [(axis, axis, "") for axis in "XYZ"]
 CURVE_AXES = [(f"{sign}_{x}", f"{'+' if sign == 'POS' else '−'}{x}", "")
               for sign in ("POS", "NEG") for x in "XYZ"]
-BOOL_MODES = [(mode, mode.title(), "") for mode in ("DIFFERENCE", "UNION", "INTERSECT")]
+BOOL_MODES = [("DIFFERENCE", "差集", ""), ("UNION", "并集", ""), ("INTERSECT", "交集", "")]
 _UI_FIELDS = {
-    "BEVEL": [("width", "distance", "Width"), ("segments", "segments", "Segments"),
-              ("limit_method", "limit_method", "Limit Method"), ("affect", "affect", "Affect"),
-              ("edge_weight", "edge_weight", "Edge Weight Attribute"),
-              ("vertex_weight", "vertex_weight", "Vertex Weight Attribute"),
-              ("vertex_group", "bevel_group", "Vertex Group"),
-              ("miter_outer", "miter_outer", "Outer Miter"), ("miter_inner", "miter_inner", "Inner Miter")],
-    "SOLIDIFY": [("thickness", "distance", "Local Thickness"), ("offset", "offset", "Offset"),
-                 ("use_even_offset", "even_offset", "Even Offset")],
-    "MIRROR": [("use_axis", "axes", "Axes"), ("use_clip", "flag", "Clipping"),
-               ("mirror_object", "reference_name", "Mirror Plane Object"), ("use_mirror_merge", "merge", "Merge"),
-               ("merge_threshold", "positive_distance", "Merge Threshold")],
-    "SUBSURF": [("levels", "subdivision", "Viewport Levels"), ("render_levels", "render_levels", "Render Levels")],
-    "ARRAY": [("count", "count", "Count"), ("use_constant_offset", "constant", "Constant Offset"),
-              ("constant_offset_displace", "vector", "Local Offset"),
-              ("use_relative_offset", "relative", "Relative Offset"),
-              ("relative_offset_displace", "relative_vector", "Relative Factors")],
-    "SCREW": [("axis", "axis", "Axis"), ("angle", "angle", "Angle"), ("steps", "steps", "Steps")],
-    "WELD": [("merge_threshold", "positive_distance", "Merge Threshold"), ("mode", "weld_mode", "Mode")],
-    "WEIGHTED_NORMAL": [("weight", "weight", "Weight"), ("keep_sharp", "flag", "Keep Sharp")],
-    "SHRINKWRAP": [("target", "reference_name", "Surface"), ("offset", "distance", "Offset")],
-    "LATTICE": [("object", "reference_name", "Lattice"), ("strength", "strength", "Strength")],
-    "SIMPLE_DEFORM": [("deform_method", "method", "Method"), ("deform_axis", "axis", "Axis"),
-                      ("factor", "factor", "Factor / Radians")],
-    "CURVE": [("object", "reference_name", "Curve"), ("deform_axis", "curve_axis", "Axis")],
-    "DECIMATE": [("decimate_type", "decimate_mode", "Mode"), ("ratio", "ratio", "Ratio"),
-                 ("angle_limit", "limit_angle", "Angle Limit"), ("iterations", "iterations", "Iterations")],
-    "TRIANGULATE": [("quad_method", "quad_method", "Quad Method"), ("ngon_method", "ngon_method", "N-gon Method"),
-                    ("min_vertices", "min_vertices", "Minimum Vertices")],
-    "DATA_TRANSFER": [("object", "reference_name", "Source Mesh"), ("mix_factor", "ratio", "Mix Factor")],
+    "BEVEL": [("width", "distance", "宽度"), ("segments", "segments", "段数"),
+              ("limit_method", "limit_method", "限制方式"), ("affect", "affect", "影响元素"),
+              ("edge_weight", "edge_weight", "边权重属性"),
+              ("vertex_weight", "vertex_weight", "点权重属性"),
+              ("vertex_group", "bevel_group", "顶点组"),
+              ("miter_outer", "miter_outer", "外角斜接"), ("miter_inner", "miter_inner", "内角斜接")],
+    "SOLIDIFY": [("thickness", "distance", "局部壁厚"), ("offset", "offset", "偏移"),
+                 ("use_even_offset", "even_offset", "均匀厚度")],
+    "MIRROR": [("use_axis", "axes", "轴向"), ("use_clip", "flag", "裁剪约束"),
+               ("mirror_object", "reference_name", "镜像平面物体"), ("use_mirror_merge", "merge", "合并"),
+               ("merge_threshold", "positive_distance", "合并阈值")],
+    "SUBSURF": [("levels", "subdivision", "视口级别"), ("render_levels", "render_levels", "渲染级别")],
+    "ARRAY": [("count", "count", "数量"), ("use_constant_offset", "constant", "恒定偏移"),
+              ("constant_offset_displace", "vector", "局部偏移"),
+              ("use_relative_offset", "relative", "相对偏移"),
+              ("relative_offset_displace", "relative_vector", "相对偏移系数")],
+    "SCREW": [("axis", "axis", "轴向"), ("angle", "angle", "角度"), ("steps", "steps", "步数")],
+    "WELD": [("merge_threshold", "positive_distance", "合并阈值"), ("mode", "weld_mode", "模式")],
+    "WEIGHTED_NORMAL": [("weight", "weight", "权重"), ("keep_sharp", "flag", "保留锐边")],
+    "SHRINKWRAP": [("target", "reference_name", "贴合表面"), ("offset", "distance", "偏移")],
+    "LATTICE": [("object", "reference_name", "晶格"), ("strength", "strength", "强度")],
+    "SIMPLE_DEFORM": [("deform_method", "method", "方法"), ("deform_axis", "axis", "轴向"),
+                      ("factor", "factor", "系数或弧度")],
+    "CURVE": [("object", "reference_name", "路径曲线"), ("deform_axis", "curve_axis", "轴向")],
+    "DECIMATE": [("decimate_type", "decimate_mode", "模式"), ("ratio", "ratio", "比例"),
+                 ("angle_limit", "limit_angle", "角度限制"), ("iterations", "iterations", "迭代次数")],
+    "TRIANGULATE": [("quad_method", "quad_method", "四边面方法"), ("ngon_method", "ngon_method", "多边面方法"),
+                    ("min_vertices", "min_vertices", "最少顶点数")],
+    "DATA_TRANSFER": [("object", "reference_name", "源网格"), ("mix_factor", "ratio", "混合系数")],
 }
 _TRANSFER_DATA = {
     "GROUPS": ("vert", "verts", "VGROUP_WEIGHTS"),
@@ -78,55 +83,55 @@ def _call(operator, context, tool, params, message=None):
 
 class HSW_OT_stack_params(bpy.types.Operator):
     bl_idname = "hard_surface.stack_params"
-    bl_label = "Native Modifier"
+    bl_label = "原生修改器"
     bl_options = {"REGISTER", "UNDO"}
 
-    action: EnumProperty(items=[("ADD", "Add", ""), ("UPDATE", "Update", "")], options={"HIDDEN"})
-    modifier_name: StringProperty(name="Name")
-    modifier_type: EnumProperty(name="Type", items=NATIVE_ITEMS)
-    distance: FloatProperty(name="Distance", default=0.01, subtype="DISTANCE", unit="LENGTH")
-    positive_distance: FloatProperty(name="Threshold", default=0.001, min=0, subtype="DISTANCE", unit="LENGTH")
-    offset: FloatProperty(name="Offset", default=-1, min=-1, max=1)
-    angle: FloatProperty(name="Angle", default=tau, unit="ROTATION", subtype="ANGLE")
-    segments: IntProperty(name="Segments", default=3, min=1, max=32)
-    count: IntProperty(name="Count", default=3, min=1, max=1000)
-    steps: IntProperty(name="Steps", default=32, min=3, max=512)
-    subdivision: IntProperty(name="Subdivisions", default=2, min=0, max=5)
-    render_levels: IntProperty(name="Render Levels", default=2, min=0, max=5)
-    flag: BoolProperty(name="Enabled", default=True)
-    even_offset: BoolProperty(name="Even Offset")
-    merge: BoolProperty(name="Merge", default=True)
-    constant: BoolProperty(name="Constant Offset", default=True)
-    relative: BoolProperty(name="Relative Offset", default=False)
+    action: EnumProperty(items=[("ADD", "添加", ""), ("UPDATE", "Update", "")], options={"HIDDEN"})
+    modifier_name: StringProperty(name="名称")
+    modifier_type: EnumProperty(name="类型", items=NATIVE_ITEMS)
+    distance: FloatProperty(name="距离", default=0.01, subtype="DISTANCE", unit="LENGTH")
+    positive_distance: FloatProperty(name="阈值", default=0.001, min=0, subtype="DISTANCE", unit="LENGTH")
+    offset: FloatProperty(name="偏移", default=-1, min=-1, max=1)
+    angle: FloatProperty(name="角度", default=tau, unit="ROTATION", subtype="ANGLE")
+    segments: IntProperty(name="段数", default=3, min=1, max=32)
+    count: IntProperty(name="数量", default=3, min=1, max=1000)
+    steps: IntProperty(name="步数", default=32, min=3, max=512)
+    subdivision: IntProperty(name="细分级别", default=2, min=0, max=5)
+    render_levels: IntProperty(name="渲染级别", default=2, min=0, max=5)
+    flag: BoolProperty(name="启用", default=True)
+    even_offset: BoolProperty(name="均匀厚度")
+    merge: BoolProperty(name="合并", default=True)
+    constant: BoolProperty(name="恒定偏移", default=True)
+    relative: BoolProperty(name="相对偏移", default=False)
     relative_vector: FloatVectorProperty(size=3, default=(1, 0, 0))
     limit_method: EnumProperty(items=[(x, x.title(), "") for x in ("NONE", "ANGLE", "WEIGHT", "VGROUP")], default="ANGLE")
     affect: EnumProperty(items=[(x, x.title(), "") for x in ("EDGES", "VERTICES")])
     edge_weight: StringProperty(default="bevel_weight_edge")
     vertex_weight: StringProperty(default="bevel_weight_vert")
-    bevel_group: StringProperty(name="Vertex Group")
+    bevel_group: StringProperty(name="顶点组")
     miter_outer: EnumProperty(items=[("MITER_" + x, x.title(), "") for x in ("SHARP", "PATCH", "ARC")])
     miter_inner: EnumProperty(items=[("MITER_" + x, x.title(), "") for x in ("SHARP", "ARC")])
-    axes: BoolVectorProperty(name="Axes", size=3, default=(True, False, False), subtype="XYZ")
-    vector: FloatVectorProperty(name="Local Offset", size=3, default=(1, 0, 0), subtype="TRANSLATION", unit="LENGTH")
-    axis: EnumProperty(name="Axis", items=AXES, default="Z")
-    curve_axis: EnumProperty(name="Curve Axis", items=CURVE_AXES, default="POS_X")
-    method: EnumProperty(name="Method", items=[(item, item.title(), "") for item in ("TWIST", "BEND", "TAPER", "STRETCH")])
-    weld_mode: EnumProperty(name="Mode", items=[("ALL", "All", ""), ("CONNECTED", "Connected", "")])
-    reference_name: StringProperty(name="Reference Object")
-    strength: FloatProperty(name="Strength", default=1, min=0, max=1)
-    factor: FloatProperty(name="Factor", default=0.25)
-    weight: IntProperty(name="Weight", min=1, max=100, default=50)
+    axes: BoolVectorProperty(name="轴向", size=3, default=(True, False, False), subtype="XYZ")
+    vector: FloatVectorProperty(name="局部偏移", size=3, default=(1, 0, 0), subtype="TRANSLATION", unit="LENGTH")
+    axis: EnumProperty(name="轴向", items=AXES, default="Z")
+    curve_axis: EnumProperty(name="曲线轴向", items=CURVE_AXES, default="POS_X")
+    method: EnumProperty(name="方法", items=[(item, item.title(), "") for item in ("TWIST", "BEND", "TAPER", "STRETCH")])
+    weld_mode: EnumProperty(name="模式", items=[("ALL", "全部", ""), ("CONNECTED", "Connected", "")])
+    reference_name: StringProperty(name="引用物体")
+    strength: FloatProperty(name="强度", default=1, min=0, max=1)
+    factor: FloatProperty(name="系数", default=0.25)
+    weight: IntProperty(name="权重", min=1, max=100, default=50)
     expected_index: IntProperty(options={"HIDDEN"}, default=-1)
-    ratio: FloatProperty(name="Factor", min=0, max=1, default=0.5)
-    limit_angle: FloatProperty(name="Angle Limit", min=0, max=tau, default=0.0873, unit="ROTATION", subtype="ANGLE")
-    iterations: IntProperty(name="Iterations", min=0, max=32, default=1)
-    min_vertices: IntProperty(name="Minimum Vertices", min=3, max=1000, default=4)
-    decimate_mode: EnumProperty(name="Mode", items=[(x, x.title(), "") for x in ("COLLAPSE", "UNSUBDIV", "DISSOLVE")])
-    quad_method: EnumProperty(name="Quad Method", items=[(x, x.replace("_", " ").title(), "") for x in (
+    ratio: FloatProperty(name="系数", min=0, max=1, default=0.5)
+    limit_angle: FloatProperty(name="角度限制", min=0, max=tau, default=0.0873, unit="ROTATION", subtype="ANGLE")
+    iterations: IntProperty(name="迭代次数", min=0, max=32, default=1)
+    min_vertices: IntProperty(name="最少顶点数", min=3, max=1000, default=4)
+    decimate_mode: EnumProperty(name="模式", items=[(x, x.title(), "") for x in ("COLLAPSE", "UNSUBDIV", "DISSOLVE")])
+    quad_method: EnumProperty(name="四边面方法", items=[(x, x.replace("_", " ").title(), "") for x in (
         "BEAUTY", "FIXED", "FIXED_ALTERNATE", "SHORTEST_DIAGONAL", "LONGEST_DIAGONAL")])
-    ngon_method: EnumProperty(name="N-gon Method", items=[("BEAUTY", "Beauty", ""), ("CLIP", "Clip", "")])
-    transfer_data: EnumProperty(name="Data", items=[("GROUPS", "Vertex Groups", ""), ("UV", "UVs", ""),
-                                                    ("NORMAL", "Custom Normals", ""), ("SHARP", "Sharp Edges", "")])
+    ngon_method: EnumProperty(name="多边面方法", items=[("BEAUTY", "优化", ""), ("CLIP", "Clip", "")])
+    transfer_data: EnumProperty(name="数据", items=[("GROUPS", "顶点组", ""), ("UV", "UVs", ""),
+                                                    ("NORMAL", "自定义法线", ""), ("SHARP", "Sharp Edges", "")])
 
     @classmethod
     def poll(cls, context):
@@ -136,7 +141,7 @@ class HSW_OT_stack_params(bpy.types.Operator):
         if self.action == "UPDATE":
             mod = context.object.modifiers.get(self.modifier_name)
             if mod is None or mod.type not in _UI_FIELDS:
-                self.report({"ERROR"}, "Choose a supported modifier")
+                self.report({"ERROR"}, "请选择可编辑的修改器")
                 return {"CANCELLED"}
             self.modifier_type = mod.type
             self.expected_index = context.object.modifiers.find(mod.name)
@@ -181,11 +186,11 @@ class HSW_OT_stack_params(bpy.types.Operator):
         if self.modifier_type == "SOLIDIFY":
             from .dimensions import local_scale_report
             if local_scale_report(context.object)["nonuniform"]:
-                layout.label(text="Nonuniform world scale: measure thickness along the surface normal.", icon="INFO")
+                layout.label(text="物体世界缩放不均匀，请沿表面法线测量厚度。", icon="INFO")
         if self.modifier_type == "ARRAY" and self.action == "UPDATE":
             modifier = context.object.modifiers.get(self.modifier_name)
             if modifier and modifier.type == "ARRAY" and modifier.use_object_offset:
-                layout.label(text="Object Offset also contributes to each step.", icon="INFO")
+                layout.label(text="每个阵列实例同时使用对象偏移。", icon="INFO")
         if self.action == "ADD" and self.modifier_type == "DATA_TRANSFER":
             layout.prop(self, "transfer_data")
 
@@ -200,7 +205,7 @@ class HSW_OT_stack_params(bpy.types.Operator):
                 if kind == "MIRROR":
                     value = None
                 else:
-                    self.report({"ERROR"}, "Choose the required reference object")
+                    self.report({"ERROR"}, "请选择引用物体")
                     return {"CANCELLED"}
             if ui in {"axes", "vector", "relative_vector"}:
                 value = list(value)
@@ -234,18 +239,19 @@ class HSW_OT_stack_params(bpy.types.Operator):
 
 class HSW_OT_stack_boolean(bpy.types.Operator):
     bl_idname = "hard_surface.stack_boolean"
-    bl_label = "Editable Boolean"
+    bl_label = "可编辑布尔"
     bl_options = {"REGISTER", "UNDO"}
 
     action: EnumProperty(items=[(item, item.title(), "") for item in ("BATCH", "REBIND", "SLICE", "CONSUMERS")],
                          options={"HIDDEN"})
-    cutter_name: StringProperty(name="Cutter")
-    modifier_name: StringProperty(name="Modifier", default="Hard Surface Boolean")
-    operation: EnumProperty(name="Operation", items=BOOL_MODES, default="DIFFERENCE")
-    use_selection: BoolProperty(name="Use Selected Target Meshes", default=False)
-    difference_name: StringProperty(name="Difference Output")
-    intersection_name: StringProperty(name="Intersect Output")
-    collection_name: StringProperty(name="Collection")
+    cutter_name: StringProperty(name="切刀")
+    modifier_name: StringProperty(name="修改器", default="Hard Surface Boolean")
+    operation: EnumProperty(name="布尔运算", items=BOOL_MODES, default="DIFFERENCE")
+    use_selection: BoolProperty(name="使用所选目标网格", default=False)
+    hide_cutter_render: BoolProperty(name="切刀不参与渲染", default=False)
+    difference_name: StringProperty(name="差集副本名称")
+    intersection_name: StringProperty(name="交集副本名称")
+    collection_name: StringProperty(name="输出集合")
     expected_cutter: StringProperty(options={"HIDDEN"})
     expected_index: IntProperty(options={"HIDDEN"}, default=-1)
 
@@ -257,7 +263,7 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
         if self.action == "REBIND":
             mod = context.object.modifiers.get(self.modifier_name)
             if mod is None or mod.type != "BOOLEAN" or mod.operand_type != "OBJECT":
-                self.report({"ERROR"}, "Choose an object Boolean layer")
+                self.report({"ERROR"}, "请选择使用网格物体作为切刀的布尔修改器")
                 return {"CANCELLED"}
             self.cutter_name = mod.object.name if mod.object else ""
             self.expected_cutter = mod.object.name if mod.object else ""
@@ -274,7 +280,7 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
         layout = self.layout
         layout.prop_search(self, "cutter_name", context.scene, "objects")
         if self.action == "REBIND":
-            layout.label(text=f"{self.modifier_name}  •  Previous {self.expected_cutter or 'None'}")
+            layout.label(text=f"{self.modifier_name} · 原切刀 {self.expected_cutter or '未指定'}")
         if self.action == "BATCH":
             layout.prop(self, "modifier_name")
             layout.prop(self, "operation")
@@ -283,48 +289,56 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
             layout.prop(self, "difference_name")
             layout.prop(self, "intersection_name")
             layout.prop_search(self, "collection_name", bpy.data, "collections")
+        layout.prop(self, "hide_cutter_render")
+
+    def _cut(self, context, tool, params, message=None):
+        result = _call(self, context, tool, params, message)
+        cutter = bpy.data.objects.get(self.cutter_name)
+        if result == {"FINISHED"} and self.hide_cutter_render and cutter and cutter.is_editable:
+            cutter.hide_render = True
+        return result
 
     def execute(self, context):
         if self.action == "CONSUMERS":
             def describe(result):
                 names = [f"{row['object']} / {row['modifier']}" for row in result["consumers"]]
-                return ", ".join(names) if names else "No Boolean consumers"
+                return ", ".join(names) if names else "没有引用此切刀的布尔修改器"
             return _call(self, context, "boolean_consumers", {}, describe)
         if not self.cutter_name:
-            self.report({"ERROR"}, "Choose a cutter object")
+            self.report({"ERROR"}, "请选择切刀物体")
             return {"CANCELLED"}
         params = {"cutter": self.cutter_name, "name": self.modifier_name}
         if self.action == "REBIND":
             params["expected_cutter"] = self.expected_cutter or None
             if self.expected_index >= 0:
                 params["expected_index"] = self.expected_index
-            return _call(self, context, "boolean_rebind", params)
+            return self._cut(context, "boolean_rebind", params)
         if self.action == "SLICE":
             params.update(difference_name=self.difference_name, intersection_name=self.intersection_name)
             if self.collection_name:
                 params["collection"] = self.collection_name
-            return _call(self, context, "boolean_slice", params, "Two editable slice outputs created")
+            return self._cut(context, "boolean_slice", params, "已创建两个可编辑的切片副本")
         params["operation"] = self.operation
         if self.use_selection:
             params["targets"] = sorted({context.object.name} | {obj.name for obj in context.selected_objects
                                                                 if obj.type == "MESH" and obj.name != self.cutter_name})
-        return _call(self, context, "boolean_batch", params)
+        return self._cut(context, "boolean_batch", params)
 
 
 class HSW_OT_stack_preset(bpy.types.Operator):
     bl_idname = "hard_surface.stack_preset"
-    bl_label = "Array or Revolve"
+    bl_label = "阵列与回转"
     bl_options = {"REGISTER", "UNDO"}
 
-    tool: EnumProperty(items=[("array_linear", "Linear Array", ""), ("array_radial", "Radial Array", ""),
-                             ("revolve", "Revolve", "")], options={"HIDDEN"})
-    modifier_name: StringProperty(name="Name")
-    count: IntProperty(name="Count", min=2, max=1000, default=4)
-    vector: FloatVectorProperty(name="Local Coordinates", size=3, default=(0, 0, 0),
+    tool: EnumProperty(items=[("array_linear", "线性阵列", ""), ("array_radial", "Radial Array", ""),
+                             ("revolve", "截面回转", "")], options={"HIDDEN"})
+    modifier_name: StringProperty(name="名称")
+    count: IntProperty(name="数量", min=2, max=1000, default=4)
+    vector: FloatVectorProperty(name="局部坐标", size=3, default=(0, 0, 0),
                                subtype="TRANSLATION", unit="LENGTH")
-    axis: EnumProperty(name="Axis", items=AXES, default="Z")
-    angle: FloatProperty(name="Angle", default=tau, unit="ROTATION", subtype="ANGLE")
-    steps: IntProperty(name="Steps", min=3, max=512, default=32)
+    axis: EnumProperty(name="轴向", items=AXES, default="Z")
+    angle: FloatProperty(name="角度", default=tau, unit="ROTATION", subtype="ANGLE")
+    steps: IntProperty(name="步数", min=3, max=512, default=32)
 
     @classmethod
     def poll(cls, context):
@@ -332,8 +346,8 @@ class HSW_OT_stack_preset(bpy.types.Operator):
 
     def invoke(self, context, event):
         if not self.modifier_name:
-            self.modifier_name = dict(array_linear="Linear Array", array_radial="Radial Array",
-                                      revolve="Revolve")[self.tool]
+            self.modifier_name = dict(array_linear="线性阵列", array_radial="环形阵列",
+                                      revolve="截面回转")[self.tool]
         if self.tool == "array_linear":
             self.vector = (1, 0, 0)
         return context.window_manager.invoke_props_dialog(self)
@@ -343,7 +357,7 @@ class HSW_OT_stack_preset(bpy.types.Operator):
         layout.prop(self, "modifier_name")
         if self.tool in {"array_linear", "array_radial"}:
             layout.prop(self, "count")
-            layout.prop(self, "vector", text="Local Offset" if self.tool == "array_linear" else "Local Pivot")
+            layout.prop(self, "vector", text="局部偏移" if self.tool == "array_linear" else "局部轴心")
         if self.tool != "array_linear":
             layout.prop(self, "axis")
             layout.prop(self, "angle")
@@ -363,7 +377,7 @@ class HSW_OT_stack_preset(bpy.types.Operator):
 
 class HSW_OT_stack_quick(bpy.types.Operator):
     bl_idname = "hard_surface.stack_quick"
-    bl_label = "Reorder or Toggle Modifier"
+    bl_label = "排序和切换修改器"
     bl_options = {"REGISTER", "UNDO"}
 
     action: EnumProperty(items=[(item, item.title(), "") for item in ("UP", "DOWN", "VIEWPORT", "RENDER")])
@@ -389,7 +403,7 @@ class HSW_OT_stack_quick(bpy.types.Operator):
 
 class VIEW3D_PT_hard_surface_stack(bpy.types.Panel):
     bl_idname = "VIEW3D_PT_hard_surface_stack"
-    bl_label = "Editable Modifier Stack"
+    bl_label = "可编辑修改器栈"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Hard Surface"
@@ -401,15 +415,15 @@ class VIEW3D_PT_hard_surface_stack(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        layout.operator("hard_surface.stack_params", text="Add Modifier", icon="ADD").action = "ADD"
-        layout.operator("hard_surface.shell_extract", text="Extract Selected Faces")
+        layout.operator("hard_surface.stack_params", text="添加修改器", icon="ADD").action = "ADD"
+        layout.operator("hard_surface.shell_extract", text="提取所选面")
         boolean = layout.box()
-        boolean.label(text="Boolean")
-        for action, label in (("BATCH", "Add Boolean"), ("SLICE", "Slice Into Two Copies"),
-                              ("CONSUMERS", "Find Consumers of Active Cutter")):
+        boolean.label(text="布尔")
+        for action, label in (("BATCH", "添加布尔修改器"), ("SLICE", "生成两个切片副本"),
+                              ("CONSUMERS", "查找引用当前切刀的修改器")):
             boolean.operator("hard_surface.stack_boolean", text=label).action = action
         array = layout.box()
-        for tool, label in (("array_linear", "Linear Array"), ("array_radial", "Radial Array"), ("revolve", "Revolve")):
+        for tool, label in (("array_linear", "线性阵列"), ("array_radial", "环形阵列"), ("revolve", "截面回转")):
             array.operator("hard_surface.stack_preset", text=label).tool = tool
         for index, modifier in enumerate(context.object.modifiers):
             entry = layout.box()
@@ -419,7 +433,7 @@ class VIEW3D_PT_hard_surface_stack(bpy.types.Panel):
                 options = row.operator("hard_surface.stack_params", text="", icon="PREFERENCES")
                 options.action, options.modifier_name = "UPDATE", modifier.name
             if modifier.type == "BOOLEAN" and modifier.operand_type == "OBJECT":
-                options = entry.operator("hard_surface.stack_boolean", text="Replace Cutter")
+                options = entry.operator("hard_surface.stack_boolean", text="替换切刀")
                 options.action, options.modifier_name = "REBIND", modifier.name
             for action, icon in (("VIEWPORT", "HIDE_OFF" if modifier.show_viewport else "HIDE_ON"),
                                  ("RENDER", "RESTRICT_RENDER_OFF" if modifier.show_render else "RESTRICT_RENDER_ON"),
@@ -434,10 +448,12 @@ _CLASSES = (HSW_OT_stack_params, HSW_OT_stack_boolean, HSW_OT_stack_preset,
             HSW_OT_stack_quick, VIEW3D_PT_hard_surface_stack)
 
 
-def register():
+def register(*, include_panels=True):
     added = []
     try:
         for cls in _CLASSES:
+            if not include_panels and issubclass(cls, bpy.types.Panel):
+                continue
             bpy.utils.register_class(cls)
             added.append(cls)
     except Exception:
@@ -448,4 +464,5 @@ def register():
 
 def unregister():
     for cls in reversed(_CLASSES):
-        bpy.utils.unregister_class(cls)
+        if cls.is_registered:
+            bpy.utils.unregister_class(cls)

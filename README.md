@@ -1,33 +1,47 @@
 # Hard Surface Workflow
 
-Hard Surface Workflow is an editable mesh and modifier-stack extension for Blender. Version **0.3.5** supports **Blender 5.3.0**. It adds precision mesh editing and geometry inspection and retains the native and compatibility LoopTools routes.
+Hard Surface Workflow is an editable mesh and modifier-stack extension for Blender. Version **0.3.8** adds interactive loop cutting and signed loop-cut requests for the companion `blenderctl` CLI. The extension also includes named-station surface sweeps, precision mesh tools and Face Flow inspection. This release was tested on **Windows Blender 5.3.0**, build `02f0899d78e3`.
 
 ## Build and install
 
 The public repository contains the project-authored extension source. The build uses a separately supplied, qualified dependency bundle containing the pinned LoopTools, EdgeFlow and Edit Mesh Tools members. The 17 dependency members from the previously qualified 0.3.1 package are byte-identical and can be reused.
 
 ```sh
-python build.py --dependency-bundle /path/to/qualified-hard-surface-package.zip --output hard_surface_workflow-0.3.5.zip
+python build.py --dependency-bundle /path/to/qualified-hard-surface-package.zip --output hard_surface_workflow-0.3.8.zip
 ```
 
-The builder verifies every dependency member against `dependencies.json` and preserves the upstream notices. Install the resulting ZIP through **Preferences → Extensions → Install from Disk**. Windows Blender 5.3.0 was used to validate the extension and verify the saved split-face and GStretch examples.
+The builder verifies every dependency member against `dependencies.json` and preserves the upstream notices. Install the resulting ZIP through **Preferences → Extensions → Install from Disk**.
 
-## Linux headless smoke test
+## Loop cut
 
-On Linux, use the Blender **5.3.0** executable and a trusted, complete **0.3.5** extension ZIP from the build above or a qualified install package:
+In a single mesh's Edit Mode, press **Alt+R** in the 3D viewport. You can also use the Edge menu or the workbench's Face Flow section. Hover to preview, left-click to cut, then continue to the next strip. Scroll for 1–32 cuts. Hold **Ctrl** to center, hold **Shift** for even spacing measured from the reference side, and press **F** to switch that side. Hold **Alt** or toggle **P** for curvature fitting. Press **Esc** or right-click to finish. Blender Undo reverses the cuts one click at a time.
+
+The viewport and CLI use the same control-cage placement. Curvature fitting moves new points using neighboring rails and records linear fallbacks. If a part depends on its existing subdivided silhouette, compare the result at the same subdivision level. The [modeling skill](skills/blender-hard-surface-modeling/references/tool-workbench.md#用工作台环切卡线) covers placement and inspection.
+
+From [blenderctl 1.0.0](https://github.com/tsist/blenderctl/releases), query `model flow-tools --tool native.loop_cut_slide`. Then run `model inspect FILE --expected-sha256 SHA --loop-cut REQUEST.json` against a saved Object Mode working copy. A request with `object` and `seed_face` lists the available directed edges. Add `params.direction_vertices` to plan a cut, or supply a world-space `ray` to pick the face and direction. Submit the resulting `loop-cut-commit.json` with `blenderctl request`. The receipt returns an `output_selector` for selecting the new edges on the saved candidate. [CLI walkthrough](https://github.com/tsist/blenderctl/blob/main/skills/blender-cli/references/loop-cut.md)
+
+Public workflow references include Loop Cut Pro 1.5 for click placement and multi-cut modes, and Loopkut, Fast Loop and EdgeFlow for alternative interaction and edge-flow behavior. The new tool builds on the project's existing BMesh implementation. [Loop Cut Pro](https://superhivemarket.com/products/loop-cut-pro/docs/) · [Loopkut](https://extensions.blender.org/add-ons/loopkut/) · [Fast Loop](https://github.com/Jrome90/Fast-Loop) · [EdgeFlow](https://github.com/BenjaminSauder/EdgeFlow)
+
+Run the synthetic loop-cut regression with the built extension archive. It covers signed placement, geometry and UV continuity, atomic rejection and reopening the candidate in a second Blender process.
 
 ```sh
-bash tests/linux-smoke.sh /path/to/blender /path/to/hard_surface_workflow-0.3.5.zip
+blender --background --factory-startup --python-exit-code 1 --python tests/test_loop_cut.py -- hard_surface_workflow-0.3.8.zip
 ```
 
-The test installs and enables the ZIP using Blender's local extension CLI. A new background process verifies that saved preferences load the installed add-on, runs the extension's native Split Face on a planar quad, and saves the result. A third process reopens the file and checks the two triangles and their shared diagonal. The test uses no display or Blender network access and removes its temporary profile and mesh on exit. A failed stage exits nonzero.
+## Linux headless installation check
 
-This checks a headless install and one native editing path. It does not exercise the interactive sidebar, the LoopTools/EdgeFlow/Edit Mesh Tools operators, or the separate `blenderctl` integration.
+Run `bash tests/linux-smoke.sh /absolute/blender /absolute/hard_surface_workflow-0.3.8.zip` with a qualified archive built from this checkout. The test installs the ZIP in a temporary profile, checks its version against the source manifest, cold-loads the registered add-on, splits a quad, and independently reopens its topology. For signed cuts and UV continuity, run the separate loop-cut regression above. Neither test qualifies the interactive viewport or external CLI.
+
+## Surface sweep
+
+In Object Mode, select the installation surface and open **N → Hard Surface → 贴面扫掠**. Load a recipe from a Blender Text datablock. Preview the sweep, review its section dimensions and minimum clearance, then commit it. A named station Empty controls a local edit. The preview marks the affected route and the saved file retains the last committed state.
+
+The [walkthrough](skills/blender-hard-surface-modeling/references/surface-sweep.md) starts with a flat test surface and a [paste-ready recipe](skills/blender-hard-surface-modeling/references/surface-sweep-example.json). It covers rounded bends, miter limits, and a hollow pipe with open ends.
 
 ## Modeling skill
 
-The [hard surface modeling skill](skills/blender-hard-surface-modeling/SKILL.md) covers subdivision cages, curved surfaces, native operators, geometry checks, and save and recovery procedures. It includes the step-by-step guides, illustrated references, and distilled case studies through tier four. Install the skill by copying its complete directory to your agent's skill directory.
+The [hard surface modeling skill](skills/blender-hard-surface-modeling/SKILL.md) covers upfront modeling plans and five-tier part breakdown methodology, three modeling routes (full-quad Sub-D cages, mid-poly bevel + weighted normals, and hybrid assemblies), three blockout strategies, Blender 5.3 golden modifier stacks, assembly interfaces, and in-process wireframe/highlight checks aligned with G1-G4 white-model review. It ships 8 focused craft guides, 22 visual comparison plates, and 2 precision rewind planners. Install the skill by copying its complete directory to your agent's skill directory.
 
-The native workflows and extension panel use Blender 5.3.0. Examples marked `blenderctl` and the two rewind planners require the matching workspace CLI 0.91.0. The older [public Blender CLI releases](https://github.com/tsist/blenderctl/releases) do not provide those 0.3.5 routes.
+The extension panel runs in Blender 5.3.0. Older examples explicitly marked workspace CLI 0.91.0 and the two rewind planners require that workspace distribution. See the [public blenderctl releases](https://github.com/tsist/blenderctl/releases) for their supported commands.
 
 The extension source is GPL-3.0-or-later. See the [license](hard_surface_workflow/LICENSE).

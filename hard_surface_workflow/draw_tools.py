@@ -21,11 +21,11 @@ _META = "hsw_surface_path_cutter"
 _MAX_POINTS = 512
 _MAX_TARGET_VERTICES = 350_000
 _OPERATIONS = (
-    ("CUTTER", "Cutter Only", "Save a closed cutter"),
-    ("DIFFERENCE", "Exact Difference", "Add a named native Exact Boolean"),
+    ("CUTTER", "只生成切刀", "保存闭合切刀"),
+    ("DIFFERENCE", "精确布尔差集", "添加保留原网格的精确布尔修改器"),
 )
-_DIRECTIONS = (("VIEW", "View", "Freeze current view direction"),
-               ("CUSTOM", "Custom", "Use a world vector"))
+_DIRECTIONS = (("VIEW", "当前视角", "使用开始绘制时的视口朝向"),
+               ("CUSTOM", "指定方向", "使用世界坐标向量"))
 _HANDLES = set()
 
 
@@ -359,6 +359,10 @@ def execute(target, tool, params):
             "modifier": modifier.name if modifier else "", "direction": list(direction), "margin": margin,
             "matrix": [tuple(row) for row in matrix], "signature": _signature(cutter),
         }, allow_nan=False)
+        if not update:
+            from .appearance import organize_cutter
+
+            organize_cutter(cutter, bpy.context.scene)
     except Exception:
         if added:
             target.modifiers.remove(added)
@@ -416,17 +420,17 @@ def _path_preview(operator):
 
 class HSW_OT_draw_surface_path(bpy.types.Operator):
     bl_idname = TOOL_OPERATOR
-    bl_label = "Draw Surface Path"
+    bl_label = "绘制表面轮廓"
     bl_options = {"REGISTER", "UNDO"}
 
-    mode: EnumProperty(items=(("PATH", "Path", "Save a closed guide"),
-                              ("CUTTER", "Cut", "Save a guide and cutter")), default="PATH")
-    operation: EnumProperty(name="Cut Mode", items=_OPERATIONS, default="DIFFERENCE")
-    path_name: StringProperty(name="Path", default="Surface Path")
-    cutter_name: StringProperty(name="Cutter", default="")
+    mode: EnumProperty(items=(("PATH", "轮廓", "保存闭合引导线"),
+                              ("CUTTER", "切刀", "保存闭合引导线和切刀")), default="PATH")
+    operation: EnumProperty(name="切割方式", items=_OPERATIONS, default="DIFFERENCE")
+    path_name: StringProperty(name="轮廓", default="Surface Path")
+    cutter_name: StringProperty(name="切刀", default="")
     direction_mode: EnumProperty(items=_DIRECTIONS, default="VIEW")
-    direction: FloatVectorProperty(name="World Direction", default=(0, 0, -1))
-    margin: FloatProperty(name="Margin", default=0.25, min=1e-6, max=1e6)
+    direction: FloatVectorProperty(name="世界方向", default=(0, 0, -1))
+    margin: FloatProperty(name="端部余量", default=0.25, min=1e-6, max=1e6)
     handle = None
 
     @classmethod
@@ -435,7 +439,7 @@ class HSW_OT_draw_surface_path(bpy.types.Operator):
 
     def invoke(self, context, _event):
         if not _editable(context.object) or not context.object.visible_get():
-            self.report({"ERROR"}, "Choose a visible local mesh")
+            self.report({"ERROR"}, "请选择可见的本地网格")
             return {"CANCELLED"}
         self.area, self.window = context.area, context.window
         self.region = next(region for region in self.area.regions if region.type == "WINDOW")
@@ -531,7 +535,7 @@ class HSW_OT_draw_surface_path(bpy.types.Operator):
 
 class HSW_OT_update_surface_path_cutter(bpy.types.Operator):
     bl_idname = TOOL_UPDATE_OPERATOR
-    bl_label = "Update Surface Path Cutter"
+    bl_label = "更新表面轮廓切刀"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -560,15 +564,15 @@ class HSW_OT_update_surface_path_cutter(bpy.types.Operator):
 
 class HSW_PG_surface_path(bpy.types.PropertyGroup):
     operation: EnumProperty(name="Output", items=_OPERATIONS, default="DIFFERENCE")
-    direction_mode: EnumProperty(name="Projection", items=_DIRECTIONS, default="VIEW")
-    direction: FloatVectorProperty(name="World Direction", default=(0, 0, -1))
-    margin: FloatProperty(name="End Margin (BU)", default=0.25, min=1e-6, max=1e6)
-    cutter_name: StringProperty(name="Cutter Name")
+    direction_mode: EnumProperty(name="投射方向", items=_DIRECTIONS, default="VIEW")
+    direction: FloatVectorProperty(name="世界方向", default=(0, 0, -1))
+    margin: FloatProperty(name="端部余量", default=0.25, min=1e-6, max=1e6)
+    cutter_name: StringProperty(name="切刀名称")
 
 
 class HSW_PT_surface_path(bpy.types.Panel):
     bl_idname = "VIEW3D_PT_hsw_surface_path"
-    bl_label = "Surface Path Cutter"
+    bl_label = "表面轮廓切刀"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Hard Surface"
@@ -579,9 +583,9 @@ class HSW_PT_surface_path(bpy.types.Panel):
             self.layout.prop(settings, prop)
         if settings.direction_mode == "CUSTOM":
             self.layout.prop(settings, "direction")
-        path = self.layout.operator(TOOL_OPERATOR, text="Draw Closed Path")
+        path = self.layout.operator(TOOL_OPERATOR, text="绘制闭合轮廓")
         path.mode, path.direction_mode, path.direction = "PATH", settings.direction_mode, settings.direction
-        cutter = self.layout.operator(TOOL_OPERATOR, text="Draw Path and Cutter")
+        cutter = self.layout.operator(TOOL_OPERATOR, text="绘制轮廓并创建切刀")
         cutter.mode, cutter.operation = "CUTTER", settings.operation
         cutter.direction_mode, cutter.direction = settings.direction_mode, settings.direction
         cutter.margin, cutter.cutter_name = settings.margin, settings.cutter_name
@@ -591,10 +595,12 @@ class HSW_PT_surface_path(bpy.types.Panel):
 _CLASSES = (HSW_OT_draw_surface_path, HSW_OT_update_surface_path_cutter, HSW_PG_surface_path, HSW_PT_surface_path)
 
 
-def register():
+def register(*, include_panels=True):
     registered = []
     try:
         for cls in _CLASSES:
+            if not include_panels and issubclass(cls, bpy.types.Panel):
+                continue
             bpy.utils.register_class(cls)
             registered.append(cls)
         bpy.types.Scene.hsw_surface_path = PointerProperty(type=HSW_PG_surface_path)
@@ -610,4 +616,5 @@ def unregister():
     _HANDLES.clear()
     del bpy.types.Scene.hsw_surface_path
     for cls in reversed(_CLASSES):
-        bpy.utils.unregister_class(cls)
+        if cls.is_registered:
+            bpy.utils.unregister_class(cls)

@@ -1,17 +1,16 @@
 schema_version = "1.0.0"
 id = "hard_surface_workflow"
-version = "0.3.5"
-name = "Hard Surface Workflow"
-tagline = "Edit mesh loops, surfaces and non-destructive modifier stacks"
+version = "0.3.8"
+name = "硬表面工作台"
+tagline = "布尔切刀、贴面扫掠、面流和修改器栈"
 maintainer = "Blender AI"
 type = "add-on"
 tags = ["Modeling", "Mesh"]
 blender_version_min = "5.3.0"
-blender_version_max = "5.3.1"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-files = "Read reference images and save multi-view review sheets"
+files = "读取参考图并保存多视角审核图"
 
 [build]
 paths_exclude_pattern = ["__pycache__/", "*.pyc", "qa/", ".git/", "/*.zip"]

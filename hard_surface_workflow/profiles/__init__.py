@@ -1719,6 +1719,7 @@ def _install_cutter_object(name, mesh, matrix, spec, dimensions, state,
     state["undo"].append(lambda: _remove_object(obj))
     collection.objects.link(obj)
     obj.matrix_world = matrix
+    obj.hide_render = True
     bpy.context.view_layer.update()
     _stamp_cutter(obj, spec, dimensions, signature, generation)
     return obj
@@ -2515,6 +2516,10 @@ class HSW_OT_profile_dimension_create(bpy.types.Operator):
         except (ValueError, TypeError, RuntimeError) as error:
             return _fail(self, settings, error)
         settings.cutter_object = bpy.data.objects.get(result["cutter"])
+        if hasattr(context.scene, "hsw_workbench"):
+            from ..appearance import organize_cutter
+
+            organize_cutter(settings.cutter_object, context.scene)
         return _succeed(self, settings, result,
                         f"Created {result['shape']} cutter {result['cutter']}")
 
@@ -2782,16 +2787,17 @@ def _purge_known_classes():
                 pass
 
 
-def register():
+def register(*, include_panels=True):
     """Register the profile property group, non-modal operators and sidebar panel."""
     global _REGISTERED
-    if (_REGISTERED and hasattr(bpy.types, "VIEW3D_PT_hsw_profiles")
-            and hasattr(bpy.types.Scene, SCENE_SETTINGS)):
+    if _REGISTERED and hasattr(bpy.types.Scene, SCENE_SETTINGS):
         return
     _purge_known_classes()
     added = []
     try:
         for cls in _UI_CLASSES:
+            if not include_panels and issubclass(cls, bpy.types.Panel):
+                continue
             bpy.utils.register_class(cls)
             added.append(cls)
         setattr(bpy.types.Scene, SCENE_SETTINGS,

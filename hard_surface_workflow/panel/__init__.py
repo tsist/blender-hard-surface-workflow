@@ -9,7 +9,7 @@ dependency cycle.
 _registered = False
 
 
-def register():
+def register(*, include_panels=True):
     """Register the dynamic state, operators and View3D sidebar panels."""
     global _registered
     if _registered:
@@ -20,7 +20,7 @@ def register():
     try:
         operators.register()
         try:
-            ui.register()
+            ui.register(include_panels=include_panels)
         except Exception:
             ui.unregister()
             raise

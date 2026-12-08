@@ -225,39 +225,108 @@ def loop_cut_scope(mesh, seed_face_index, params):
     return sorted(face.index for face in strip)
 
 
+def _loop_cut_positions(obj, mesh, seed, settings, *, detailed=True, source_corners=None):
+    from .core import MAX_CORNERS, MAX_VERTICES
+    from .loop_cut_geometry import positions, preview_digest
+
+    strip, stations, closed = _loop_cut_plan(mesh, seed, settings["direction_vertices"])
+    count = settings.get("cuts", 1)
+    if source_corners is None:
+        source_corners = sum(len(face.verts) for face in mesh.faces)
+    if (len(mesh.verts) + len(stations) * count > MAX_VERTICES
+            or source_corners + 4 * len(strip) * count > MAX_CORNERS):
+        raise ValueError("Loop Cut result exceeds the edit budget before mesh allocation")
+    _check_faces(strip, "Loop Cut input")
+    samples, factors, offsets, fallbacks = positions(obj, strip, stations, settings, RELATIVE_AREA_EPS)
+    preview_sha256 = preview_digest(obj, settings, strip, stations, samples)
+    expected = settings.get("expected_preview_sha256")
+    if expected and expected != preview_sha256:
+        raise ValueError("Stale loop-cut preview; inspect the source and preview the cut again")
+    result = {"source_faces": sorted(face.index for face in strip),
+              "source_edges": sorted(edge.index for edge in stations),
+              "closed": closed, "factor": settings["factor"], "cuts": count, "fallbacks": fallbacks,
+              "preview_sha256": preview_sha256}
+    if detailed:
+        result["cut_positions"] = [
+            {"index": index + 1, "seed_factor": factor,
+             "distance_from_reference": offsets[index] if settings.get("even", False) else None,
+             "stations": [{"source_vertices": [first.index, last.index],
+                           "factor": samples[edge][index][0], "position": list(samples[edge][index][1])}
+                          for edge, (first, last) in stations.items()]}
+            for index, factor in enumerate(factors)]
+    return strip, stations, samples, result
+
+
+def preview_loop_cut(obj, mesh, seed_face_index, settings, *, detailed=True, source_corners=None):
+    """Return the planned geometry in object-local coordinates without editing the mesh."""
+    from . import mesh_tools
+
+    settings = mesh_tools._parameters(mesh_tools.TOOLS["native.loop_cut_slide"], settings)
+    seed = _index(mesh, "faces", seed_face_index)
+    strip, _, samples, result = _loop_cut_positions(
+        obj, mesh, seed, settings, detailed=detailed, source_corners=source_corners)
+    result["segments"] = [[list(samples[incoming][index][1]), list(samples[outgoing][index][1])]
+                          for index in range(result["cuts"]) for incoming, outgoing in strip.values()]
+    result["settings"] = settings
+    return result
+
+
 def _cut_strip(obj, mesh, selected, settings):
     seed = _one_face(selected, "Loop Cut")
-    strip, stations, closed = _loop_cut_plan(mesh, seed, settings["direction_vertices"])
-    _check_faces(strip, "Loop Cut input")
-    factor = settings["factor"]
-    source_faces = sorted(face.index for face in strip)
+    strip, stations, samples, result = _loop_cut_positions(obj, mesh, seed, settings)
     split_vertices = {}
-    station_results = []
     for edge, (first, last) in stations.items():
-        selected_station = [first.index, last.index]
-        intended = first.co.lerp(last.co, factor)
-        _, vertex = bmesh.utils.edge_split(edge, first, factor)
-        if (vertex.co - intended).length > max((first.co - last.co).length, 1e-12) * 1e-6:
-            raise RuntimeError("Loop Cut did not place a vertex at its specified station")
-        split_vertices[edge] = vertex
-        station_results.append((selected_station, vertex))
-    cut_edges = []
-    result_faces = list(strip)
+        current_edge, current_first, previous = edge, first, 0.0
+        links = []
+        for factor, _ in samples[edge]:
+            local_factor = (factor - previous) / (1.0 - previous)
+            created, vertex = bmesh.utils.edge_split(current_edge, current_first, local_factor)
+            if last not in current_edge.verts:
+                current_edge = created
+            if last not in current_edge.verts:
+                raise RuntimeError("Loop Cut lost the unsplit part of a crossed edge")
+            links.append(vertex)
+            current_first, previous = vertex, factor
+        split_vertices[edge] = links
+
+    cuts = [[] for _ in range(result["cuts"])]
+    result_faces = set(strip)
     for face, (incoming, outgoing) in strip.items():
-        first, last = split_vertices[incoming], split_vertices[outgoing]
-        new_face, loop = bmesh.utils.face_split(face, first, last, use_exist=False)
-        cut = loop.edge
-        if set(cut.verts) != {first, last} or len(cut.link_faces) != 2 or not all(len(f.verts) == 4 for f in cut.link_faces):
-            raise RuntimeError("Loop Cut did not produce two quads with the expected common edge")
-        result_faces.append(new_face)
-        cut_edges.append(cut)
+        remainder = face
+        far_corner = stations[incoming][1]
+        for index, (first, last) in enumerate(zip(split_vertices[incoming], split_vertices[outgoing])):
+            new_face, loop = bmesh.utils.face_split(remainder, first, last, use_exist=False)
+            cut = loop.edge
+            if set(cut.verts) != {first, last} or set(cut.link_faces) != {remainder, new_face}:
+                raise RuntimeError("Loop Cut did not create the expected shared edge")
+            if far_corner in new_face.verts:
+                remainder = new_face
+            result_faces.add(new_face)
+            cuts[index].append(cut)
+
+    # Topology operations interpolate each custom corner layer on the original rails.
+    # Move the new vertices to the preview positions only after the interpolation.
+    for edge, vertices in split_vertices.items():
+        for vertex, (_, point) in zip(vertices, samples[edge]):
+            vertex.co = point
+    if any(len(face.verts) != 4 for face in result_faces):
+        raise RuntimeError("Loop Cut did not produce the expected quad strip")
     _check_faces(result_faces, "Loop Cut")
+    cut_edges = [edge for loop in cuts for edge in loop]
     _select_output(mesh, "EDGE", cut_edges)
     _indexed(mesh)
     bmesh.update_edit_mesh(obj.data, loop_triangles=True, destructive=True)
-    return {"source_faces": source_faces, "closed": closed, "factor": factor,
-            "stations": [{"source_vertices": pair, "cut_vertex": vertex.index} for pair, vertex in station_results],
-            "cut_edges": [edge.index for edge in cut_edges]}
+    for index, (cut, edges) in enumerate(zip(result["cut_positions"], cuts)):
+        cut["cut_edges"] = [edge.index for edge in edges]
+        cut["cut_edge_vertices"] = [sorted(vertex.index for vertex in edge.verts) for edge in edges]
+        for station, vertices in zip(cut["stations"], split_vertices.values()):
+            station["cut_vertex"] = vertices[index].index
+    # Keep the original flat result fields for callers that chain a mesh action.
+    result["stations"] = [{"source_vertices": station["source_vertices"], "cut_vertex": station["cut_vertex"]}
+                          for cut in result["cut_positions"] for station in cut["stations"]]
+    result["cut_edges"] = [edge.index for edge in cut_edges]
+    result["cut_edge_vertices"] = [pair for cut in result["cut_positions"] for pair in cut["cut_edge_vertices"]]
+    return result
 
 
 def _selected_edge_graph(edges):
