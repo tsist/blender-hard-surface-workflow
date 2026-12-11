@@ -28,6 +28,10 @@ Run the synthetic loop-cut regression with the built extension archive. It cover
 blender --background --factory-startup --python-exit-code 1 --python tests/test_loop_cut.py -- hard_surface_workflow-0.3.8.zip
 ```
 
+## Linux headless installation check
+
+Run `bash tests/linux-smoke.sh /absolute/blender /absolute/hard_surface_workflow-0.3.8.zip` with a qualified archive built from this checkout. The test installs the ZIP in a temporary profile, checks its version against the source manifest, cold-loads the registered add-on, splits a quad, and independently reopens its topology. For signed cuts and UV continuity, run the separate loop-cut regression above. Neither test qualifies the interactive viewport or external CLI.
+
 ## Surface sweep
 
 In Object Mode, select the installation surface and open **N → Hard Surface → 贴面扫掠**. Load a recipe from a Blender Text datablock. Preview the sweep, review its section dimensions and minimum clearance, then commit it. A named station Empty controls a local edit. The preview marks the affected route and the saved file retains the last committed state.
