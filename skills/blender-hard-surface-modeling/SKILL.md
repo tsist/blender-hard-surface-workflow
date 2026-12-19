@@ -17,6 +17,12 @@ $ctl = './blenderctl.ps1'
 & $ctl model flow-tools
 ```
 
+## 从参考起形与按图返修
+
+按[用参数调整有孔板](references/reference-blocks.md)先核验来源、尺度和独立留出，再用 `model reference-plan` 生成清单。改型从原始基版另建副本，读清变化范围，同机位比较改前和改后的实际孔口、配合与外轮廓。
+
+按[图上定位实操](https://github.com/tsist/blenderctl/blob/main/skills/blender-cli/references/view-mark.md)运行 `sculpt pinpoint --manifest`，指定 `receiver=hard_surface`。先看原图、落点和整个源面，青线可能跨出用户圈。定位只交接选区。先从定位报告读取 `affected`，核对对象、共用数据、变换和点位。已安装配套 0.3.8 运行包时，可将 `preview.lookup` 存为请求，在同一副本用 `model inspect --flow-selection` 复取面成员与顺序。0.3.8 的拓扑指纹不包括坐标和变换，不能代替定位复核或下游动作自己的预演。旧图、同拓扑换件、跨层或共用数据都须重新核对。
+
 ## 用工作台插入环线
 
 Hard Surface Workflow 0.3.8 的 `native.loop_cut_slide` 从种子四边面的有向边出发，一次插入 1–32 条开放或闭合环线。渐缩壳体留等宽边距用 `even`，从另一侧量用 `flip`，均分整条种子边用 `center`。等距且未居中时，均分参照侧到光标之间的距离。启用 `preserve_shape` 后读取 `fallbacks`，依赖既有细分轮廓或紧配公差时在目标档位看同位截面。视口按 **Alt+R** 连续落线，后台从 `discover --product hard-surface --actions` 查询当前入口，按预览、签名提交和回选推进。[视口与工艺](references/tool-workbench.md#用工作台环切卡线) · [公共 CLI 参数](https://github.com/tsist/blenderctl/blob/main/skills/blender-cli/references/loop-cut.md)

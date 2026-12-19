@@ -12,6 +12,10 @@ python build.py --dependency-bundle /path/to/qualified-hard-surface-package.zip 
 
 The builder verifies every dependency member against `dependencies.json` and preserves the upstream notices. Install the resulting ZIP through **Preferences → Extensions → Install from Disk**.
 
+## Reference-based modeling
+
+Follow the [plate walkthrough](skills/blender-hard-surface-modeling/references/reference-blocks.md) to check a held-out view, build an editable Boolean bore and revise the diameter on a new candidate. The [synthetic example](https://github.com/tsist/blenderctl/tree/main/examples/reference_fit) and [view-mark handoff](https://github.com/tsist/blenderctl/blob/main/skills/blender-cli/references/view-mark.md) use the companion CLI. These workflows do not change the extension package.
+
 ## Loop cut
 
 In a single mesh's Edit Mode, press **Alt+R** in the 3D viewport. You can also use the Edge menu or the workbench's Face Flow section. Hover to preview, left-click to cut, then continue to the next strip. Scroll for 1–32 cuts. Hold **Ctrl** to center, hold **Shift** for even spacing measured from the reference side, and press **F** to switch that side. Hold **Alt** or toggle **P** for curvature fitting. Press **Esc** or right-click to finish. Blender Undo reverses the cuts one click at a time.
