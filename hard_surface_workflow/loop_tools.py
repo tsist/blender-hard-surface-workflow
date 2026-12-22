@@ -351,6 +351,15 @@ def _clear_strokes(tool, context, params):
     annotation = tool == "looptools.remove_annotation"
     source = "annotation" if annotation else "grease_pencil"
     owner, layer, frame, obj = _resolve_guide(context, params, source)
+    if annotation:
+        # Keep explicitly named, unattached scratch annotations usable. An
+        # annotation with a real user must belong to the active scene alone.
+        users = bpy.data.user_map(subset={owner}).get(owner, set())
+        if users - {context.scene}:
+            raise ValueError("Shared annotation or guide outside the active scene")
+    else:
+        from . import edit_scope
+        edit_scope.require_owner(obj)
     shared_object = obj is not None and (obj.users > 1 or
         sum(scene.objects.get(obj.name) == obj for scene in bpy.data.scenes) > 1)
     if not owner.is_editable or owner.users > 1 or layer.lock or shared_object or (obj and not obj.is_editable):
@@ -608,6 +617,40 @@ def _native_call(tool, settings, context, strokes):
     return {"FINISHED"} if "FINISHED" in result else {"CANCELLED"}
 
 
+def _check_auto_bridge_budget(bm, params):
+    """Bound the vendored automatic segment count before it allocates geometry."""
+    from .core import MAX_CORNERS, MAX_VERTICES
+
+    bm.verts.ensure_lookup_table()
+    loops = upstream.bridge_get_input(bm)
+    if len(loops) < 2:
+        return
+    # Use the same pairing and edge correspondence as LoopTools 4.7.7.
+    if len(loops) > 2:
+        if params["loft"]:
+            loops = upstream.bridge_sort_loops(bm, loops, params["loft_loop"])
+        else:
+            loops = upstream.bridge_match_loops(bm, loops)
+    vertices = len(bm.verts)
+    corners = sum(len(f.verts) for f in bm.faces)
+    stride = 1 if params["loft"] else 2
+    for i in range(1, len(loops), stride):
+        pair = loops[i - 1:i + 1]
+        lines = upstream.bridge_calculate_lines(bm, pair, params["mode"], params["twist"], params["reverse"])
+        try:
+            segments = upstream.bridge_calculate_segments(bm, lines, pair, 0)
+        except (ZeroDivisionError, OverflowError, ValueError) as exc:
+            raise ValueError("Cannot determine automatic bridge segments; specify a positive segments value") from exc
+        # A closed pair reuses its first interpolation line. Count full quads
+        # even if min_width later collapses some of them to triangles.
+        columns = len(lines) - int(len(lines) > 1 and lines[0] == lines[-1])
+        vertices += columns * (segments - 1)
+        corners += 4 * (len(lines) - 1) * segments
+        if vertices > MAX_VERTICES or corners > MAX_CORNERS:
+            raise ValueError(f"Automatic bridge ({segments} segments) exceeds the edit budget "
+                             f"before mesh allocation; specify fewer segments or split the selection")
+
+
 def _check_execution(context, tool, params, strokes, bm):
     view_lock = (context.scene.transform_orientation_slots[0].type == "VIEW"
                  and any(params.get(f"lock_{axis}") for axis in "xyz"))
@@ -616,6 +659,8 @@ def _check_execution(context, tool, params, strokes, bm):
     if tool in ("looptools.bridge", "looptools.loft"):
         if params["loft_loop"] and not params["loft"]:
             raise ValueError("loft_loop requires loft mode")
+        if params["segments"] == 0:
+            _check_auto_bridge_budget(bm, params)
         estimated = sum(edge.select and not edge.hide for edge in bm.edges) * params["segments"]
         if estimated > 1_000_000:
             raise ValueError("Bridge exceeds the per-operation budget of one million generated elements")

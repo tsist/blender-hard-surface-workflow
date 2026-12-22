@@ -5,6 +5,7 @@ descriptors returned by ``core.catalog()`` into real Blender properties so the
 sidebar can offer native widgets instead of a free-form JSON box.
 """
 
+from array import array
 from copy import deepcopy
 import hashlib
 import json
@@ -869,6 +870,22 @@ def _parse_json_value(raw, label):
         ) from None
 
 
+def _widget_value(params, binding, prop):
+    value = getattr(params, prop)
+    if binding.item_type != "number" or type(value) is not float or not math.isfinite(value):
+        return value
+    # FloatProperty rounds the hard limits to float32. Restore only an
+    # outward-rounded endpoint, leaving all other values for core validation.
+    spec = binding.spec["items"] if binding.kind == "fixed" else binding.spec
+    lo = _finite_float(spec.get("min", spec.get("minimum")), None)
+    hi = _finite_float(spec.get("max", spec.get("maximum")), None)
+    if lo is not None and value < lo and value == array("f", [lo])[0]:
+        return lo
+    if hi is not None and value > hi and value == array("f", [hi])[0]:
+        return hi
+    return value
+
+
 def collect_params(settings, tool_id):
     """Read Blender widgets into a JSON-compatible core parameter dict."""
     bindings = BINDINGS.get(tool_id)
@@ -889,7 +906,7 @@ def collect_params(settings, tool_id):
             if binding.null_prop and getattr(params, binding.null_prop):
                 result[binding.name] = None
             else:
-                value = getattr(params, binding.prop)
+                value = _widget_value(params, binding, binding.prop)
                 if tool_id == "native.bevel" and binding.name == "affect" and value == "AUTO":
                     continue
                 result[binding.name] = value
@@ -900,7 +917,7 @@ def collect_params(settings, tool_id):
             ]
         elif binding.kind == "fixed":
             result[binding.name] = [
-                getattr(params, prop) for prop, _default in binding.items
+                _widget_value(params, binding, prop) for prop, _default in binding.items
             ]
         elif binding.kind == "json":
             result[binding.name] = _parse_json_value(
@@ -972,6 +989,16 @@ def valid_resolved(value):
         if history is None or not set(history) <= set(indices):
             return False
     fingerprint = value.get("topology_sha256")
+    if "slide_rails_sha256" in value:
+        if value["domain"] != "EDGE" or "region_sha256" not in value:
+            return False
+        rails = value["slide_rails_sha256"]
+        if not isinstance(rails, str) or len(rails) != 64 or any(c not in "0123456789abcdef" for c in rails):
+            return False
+    if "region_sha256" in value:
+        region = value["region_sha256"]
+        if not isinstance(region, str) or len(region) != 64 or any(c not in "0123456789abcdef" for c in region):
+            return False
     if not isinstance(fingerprint, str) or len(fingerprint) != 64:
         return False
     return all(character in "0123456789abcdef" for character in fingerprint)
@@ -984,14 +1011,15 @@ def explicit_selector(resolved):
     indices = list(resolved["indices"])
     history = _selection_history(resolved)
     order = indices
-    if (history is not None and len(history) == len(indices)
-            and set(history) == set(indices)):
-        order = history
+    if history:
+        picked = set(history)
+        order = [i for i in sorted(indices) if i not in picked] + list(history)
     return {
         "kind": "indices",
         "domain": resolved["domain"],
         "indices": list(order),
         "topology_sha256": resolved["topology_sha256"],
+        **{key: resolved[key] for key in ("region_sha256", "slide_rails_sha256") if key in resolved},
     }
 
 
@@ -1010,6 +1038,27 @@ def cached_preview(settings):
     return resolved
 
 
+def execution_sha256(settings):
+    """Bind effective execute arguments, independent of the selection digest."""
+    tool = settings.tool
+    try:
+        params = collect_params(settings, tool)
+        group = settings.protect_group.strip() if settings.use_protect else None
+        if group:
+            from .. import selection
+            target = settings.target_object or bpy.context.object
+            protected = selection.resolve(target, {"kind": "vertex_group", "group": group})
+            if not protected["indices"]:
+                return None
+            group = [group, protected["region_sha256"]]
+        payload = [tool, params, int(settings.repeat), bool(settings.allow_expansion), group]
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RuntimeError):
+        # A selection-only preview is still useful without a valid tool.
+        return None
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def store_preview(settings, resolved, source=None, object_name="",
                   object_uid=0, mesh_name="", mesh_uid=0):
     """Persist a resolved preview so execute can reuse the exact indices."""
@@ -1024,6 +1073,10 @@ def store_preview(settings, resolved, source=None, object_name="",
     }
     if history is not None:
         value["selection_history"] = list(history)
+    for key in ("region_sha256", "slide_rails_sha256"):
+        if key in resolved:
+            value[key] = resolved[key]
+    value["execution_sha256"] = execution_sha256(settings)
     settings.preview_json = json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )

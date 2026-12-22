@@ -8,7 +8,7 @@ import bpy
 from bpy.props import IntProperty, StringProperty
 from mathutils import Matrix
 
-from . import selection
+from . import edit_scope, selection
 
 
 TOOL = "shell_extract"
@@ -41,6 +41,7 @@ def _destination(obj, name):
         raise ValueError("The destination collection must belong to the current scene")
     if collection.library or collection.override_library or not collection.is_editable:
         raise ValueError("The destination collection is read-only")
+    edit_scope.require_destination(collection)
     return collection
 
 
@@ -163,9 +164,9 @@ def execute(obj, tool, params):
 
 
 def _active_faces(obj):
+    from .panel.settings import explicit_selector
     current = selection.resolve(obj, {"kind": "current", "domain": "FACE"})
-    return {"kind": "indices", "domain": "FACE", "indices": current["indices"],
-            "topology_sha256": current["topology_sha256"]}
+    return explicit_selector(current)
 
 
 class HSW_OT_shell_extract(bpy.types.Operator):
@@ -201,7 +202,9 @@ class HSW_OT_shell_extract(bpy.types.Operator):
 
     def execute(self, context):
         try:
-            selector = json.loads(self.prepared_selector) if self.prepared_selector else _active_faces(context.object)
+            selector = _active_faces(context.object)
+            if self.prepared_selector and selector != json.loads(self.prepared_selector):
+                raise ValueError("Stale face selection or target changed. Select the faces again.")
             params = {"name": self.output_name, "selector": selector}
             if self.collection_name:
                 params["collection"] = self.collection_name

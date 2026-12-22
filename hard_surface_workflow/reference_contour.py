@@ -369,6 +369,9 @@ def _destination(name):
     if collection is not None and (not collection.is_editable or collection.library or collection.override_library
                                    or (collection != scene and collection not in scene.children_recursive)):
         raise ValueError("The guide destination must be editable and belong to the active scene")
+    if collection is not None:
+        from . import edit_scope
+        edit_scope.require_destination(collection)
     return collection, name
 
 

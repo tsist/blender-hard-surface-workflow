@@ -615,8 +615,13 @@ class HSW_OT_face_flow_run(bpy.types.Operator):
                               else "shown" if evidence["overlays"] and evidence["wireframes"]
                               else "overlay_disabled",
                 }
-            state.status = ("追踪已记录，核对参考与停点。" if self.operation == "TRACE"
-                            else "预扫已记录，请按实际结构核实候选。")
+            if self.operation == "TRACE":
+                state.status = "追踪已记录，核对参考与停点。"
+            else:
+                state.status = {
+                    "skipped": "超出元素预算，未执行预扫。",
+                    "partial": "部分未核实，请查看分项覆盖。",
+                }.get(report["scan"]["status"], "预扫已记录，请核实候选与适用范围。")
             _redraw(context.window)
         except (ValueError, RuntimeError) as error:
             self.report({"ERROR"}, str(error))
@@ -826,15 +831,33 @@ def _draw_trace(layout, trace):
 def _draw_scan(layout, scan):
     box = layout.box()
     candidates = scan.get("candidates", ())
-    box.label(text=f"候选 {len(candidates)} · {scan['status']}")
+    status = {"complete": "已预扫，待复核", "partial": "部分未核实", "skipped": "未执行"}
+    box.label(text=f"候选 {len(candidates)} · {status.get(scan['status'], scan['status'])}")
+    coverage = scan.get("coverage", {})
+    reasons = {}
+    for item in coverage.get("checks", {}).values():
+        sample = f"{item['label']} {item['checked']} {item['unit']}"
+        if "candidate_pair_checks" in item:
+            sample += f" · 比较 {item['candidate_pair_checks']} 对"
+        note = {"no_samples": "无样本", "skipped": "跳过", "partial": "未查完",
+                "not_applicable": "不适用"}.get(item["status"])
+        box.label(text=f"{sample} · {note}" if note else sample)
+        if item["reason"]:
+            reasons.setdefault((item["reason"], item["remedy"]), []).append(item["label"])
+    for (reason, remedy), labels in reasons.items():
+        box.label(text="、".join(labels) if len(labels) < 4 else "全部分项", icon="INFO")
+        box.label(text=reason)
+        box.label(text=remedy)
     for candidate in candidates[:4]:
         element = _ELEMENTS.get(candidate.get("domain"), "")
         box.label(text=f"{element} {candidate.get('index', '')} · {candidate['kind']}")
     omitted = scan.get("omitted_candidate_count", 0)
     if omitted:
-        box.label(text=f"另有 {omitted} 个候选未显示")
-    for reason in scan.get("coverage", {}).get("unverified", ())[:3]:
-        box.label(text=f"未覆盖 · {reason}")
+        box.label(text=f"达到上限，另有 {omitted} 个候选未显示")
+        box.label(text="提高候选上限或分件定位。")
+    if not coverage.get("checks"):
+        for reason in coverage.get("unverified", ()):
+            box.label(text=f"未覆盖 · {reason}")
     box.label(text="紫色候选 · JSON 含依据与覆盖范围")
 
 

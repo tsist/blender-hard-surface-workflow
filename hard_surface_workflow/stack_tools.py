@@ -1,10 +1,16 @@
 """Object-mode hard-surface tools backed by Blender's native modifier RNA."""
 
+from array import array
 from contextlib import contextmanager
 from math import ceil, isfinite, tau
 
 import bpy
 from mathutils import Matrix, Vector
+
+if __package__:
+    from . import edit_scope
+else:  # Standalone profile tests import this file from the extension root.
+    import edit_scope
 
 
 NATIVE = {
@@ -79,7 +85,7 @@ _ACTIONS = {
                       ["collection", "name"]),
     "array_linear": ("Add a live constant-offset array", ["name", "count", "offset"], ["merge_threshold"]),
     "array_radial": ("Add a live Array and local-axis rotation pivot", ["name", "count", "axis", "pivot"],
-                     ["angle", "collection", "controller_name", "merge_threshold"]),
+                     ["angle", "collection", "controller_name", "merge_threshold", "use_merge_vertices_cap"]),
     "revolve": ("Revolve a profile with a live Screw modifier", ["name", "axis", "steps"],
                 ["angle", "screw_offset", "merge_threshold"]),
 }
@@ -109,6 +115,8 @@ def _local_mesh(obj, write):
         raise ValueError(f"{obj.name!r} must be in the current View Layer")
     if write and (obj.mode != "OBJECT" or obj.library or obj.override_library or not obj.is_editable):
         raise ValueError(f"Use a writable local target in Object Mode: {obj.name!r}")
+    if write:
+        edit_scope.require_owner(obj)
     return obj
 
 
@@ -438,7 +446,7 @@ def _boolean_values(cutter, operation):
 
 def _validate_weight_attribute(obj, modifier, settings):
     field = "vertex_weight" if modifier.affect == "VERTICES" else "edge_weight"
-    if modifier.limit_method != "WEIGHT" or field not in settings:
+    if modifier.limit_method != "WEIGHT":
         return
     name = getattr(modifier, field)
     upstream = list(obj.modifiers)[:obj.modifiers.find(modifier.name)]
@@ -447,7 +455,20 @@ def _validate_weight_attribute(obj, modifier, settings):
     attribute = obj.data.attributes.get(name)
     domain = "POINT" if field == "vertex_weight" else "EDGE"
     if attribute is None or attribute.domain != domain or attribute.data_type != "FLOAT":
-        raise ValueError(f"Bevel weight {name!r} requires a FLOAT attribute on the {domain} domain of the input mesh")
+        if field in settings:
+            raise ValueError(f"Bevel weight {name!r} requires a FLOAT attribute on the {domain} domain of the input mesh")
+        return f"当前网格缺少倒角权重 {name}，按权重限制的倒角可能不生效。"
+    if not any(value.value > 0.0 for value in attribute.data):
+        return f"当前网格的 {name} 没有正权重，请检查倒角范围。"
+
+
+def _modifier_result(obj, modifier, settings):
+    result = {"modifier": _snapshot(modifier)}
+    if modifier.type == "BEVEL":
+        warning = _validate_weight_attribute(obj, modifier, settings)
+        if warning:
+            result["warning"] = warning
+    return result
 
 
 def _stack_add(obj, p, undo):
@@ -455,9 +476,7 @@ def _stack_add(obj, p, undo):
     if p["type"] == "BOOLEAN" and values.get("object") is None:
         raise ValueError("An object operand is required for a new Boolean")
     modifier = _append(obj, p["name"], p["type"], values, undo)
-    if modifier.type == "BEVEL":
-        _validate_weight_attribute(obj, modifier, values)
-    return {"modifier": _snapshot(modifier)}
+    return _modifier_result(obj, modifier, values)
 
 
 def _stack_update(obj, p, undo):
@@ -471,9 +490,7 @@ def _stack_update(obj, p, undo):
     before = _snapshot(modifier)
     for key, value in settings.items():
         _set(modifier, key, value, undo)
-    if modifier.type == "BEVEL":
-        _validate_weight_attribute(obj, modifier, settings)
-    return {"before": before, "modifier": _snapshot(modifier)}
+    return {"before": before, **_modifier_result(obj, modifier, settings)}
 
 
 def _stack_toggle(obj, p, undo):
@@ -584,6 +601,7 @@ def _collection(obj, name):
             raise ValueError(f"Collection is outside the scene: {name!r}")
     if result.library or result.override_library or not result.is_editable:
         raise ValueError(f"Destination collection is read-only: {result.name!r}")
+    edit_scope.require_destination(result)
     return result
 
 
@@ -665,7 +683,15 @@ def _array_radial(obj, p, undo):
     if bpy.data.objects.get(name) is not None or obj.modifiers.get(modifier_name) is not None:
         raise ValueError("Radial array requires a new modifier name and pivot object")
     values = _settings(obj, "ARRAY", {"count": count, "use_constant_offset": False, "use_relative_offset": False,
-                                      "use_object_offset": True, **_merge_settings(p)})
+                                      "use_object_offset": True, **_merge_settings(p),
+                                      "use_merge_vertices_cap": p.get("use_merge_vertices_cap", False)})
+    # First/last welding is separate from adjacent merging. Validate before adding either ID.
+    if values["use_merge_vertices_cap"]:
+        # RNA stores a float. A positive JSON number can round to zero before evaluation.
+        if array("f", [values.get("merge_threshold", 0)])[0] <= 0:
+            raise ValueError("Closing the radial array requires a positive merge_threshold in Blender precision")
+        if abs(angle) != tau:
+            raise ValueError("Closing the radial array requires a full turn (positive or negative)")
     _budget_append(obj, modifier_name, "ARRAY", values)
     controller = bpy.data.objects.new(name, None)
     undo.append(lambda: bpy.data.objects.remove(controller, do_unlink=True))
@@ -693,7 +719,7 @@ _IMPLEMENTATIONS = {
 }
 
 
-def execute(obj, tool, params):
+def execute(obj, tool, params, *, hide_cutter_render=False):
     """Apply one bounded native operation and return JSON-compatible evidence."""
     if not isinstance(tool, str) or tool not in _ACTIONS or not isinstance(params, dict):
         raise ValueError("Known stack tool and a params object are required")
@@ -709,8 +735,19 @@ def execute(obj, tool, params):
         return {**evidence, "stack": [_snapshot(modifier) for modifier in obj.modifiers]}
     if tool == "boolean_consumers":
         return {**evidence, "consumers": _boolean_consumers(obj)}
+    # The panel can request a second write. Resolve in the same view layer and
+    # reject shared cutters before touching the target or creating slice copies.
+    cutter = None
+    if hide_cutter_render:
+        if tool not in {"boolean_batch", "boolean_rebind", "boolean_slice"}:
+            raise ValueError("Only Boolean edits can hide their cutter")
+        cutter = _object(params["cutter"], {"MESH"})
+        if not cutter.hide_render:
+            _local_mesh(cutter, write=True)
     with _transaction() as undo:
         result = _IMPLEMENTATIONS[tool](obj, params, undo)
+        if cutter is not None and not cutter.hide_render:
+            _set(cutter, "hide_render", True, undo)
         mod = result.get("modifier")
         if isinstance(mod, dict) and mod.get("type") == "ARRAY":
             result["array_step"] = _array_step(obj, obj.modifiers[mod["name"]])

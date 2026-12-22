@@ -46,16 +46,17 @@
 使用公共 CLI 跑连续工序或精确调点出错时，可用本技能自带的两个只读规划脚本生成安全回退请求，再交给 `blenderctl` 执行：
 
 - **按工序回退（`scripts/plan_step_rewind.py`）**：把一次多步 `model.prepare` 作业回退到第 `N` 步（从 0 起算）之前，从父锚点干净重放前半段。
-  ```powershell
-  $ctl     = './blenderctl.ps1'
-  $blender = (& $ctl discover --summary | ConvertFrom-Json).data.selected_blender.file
-  $py      = (Get-ChildItem -Path (Split-Path $blender -Parent) -Recurse -Filter 'python.exe' | Select-Object -First 1).FullName
-  $script  = './.agents/skills\blender-hard-surface-modeling\scripts\plan_step_rewind.py'
+  在支持 0.3.13 的 blenderctl 源码根目录执行。先按该仓库说明安装已验证的扩展包。将 `$skillRoot` 设为本技能目录的绝对路径，`$jobDir` 为成功作业目录，`$currentBlend` 为当前候选，`$rewindReqJson` 与 `$newJobsDir` 指向旧作业之外的新路径。下面的例子保留前两步。先检查规划结果，再提交新请求。
 
-  & $py -X utf8 $script $jobDir
-  & $py -X utf8 $script $jobDir --before-index 2 --current $currentBlend --output $rewindReqJson
-  & $ctl --jobs-dir $newJobsDir request $rewindReqJson
+  ```powershell
+  $tools = (Resolve-Path -LiteralPath './tools').Path
+  $script = Join-Path $skillRoot 'scripts/plan_step_rewind.py'
+  python -I -B $script --tools-root $tools $jobDir --before-index 2 --current $currentBlend --output $rewindReqJson
+  if ($LASTEXITCODE -ne 0) { throw '无法安全重放，请核对来源和版本' }
+  Get-Content -LiteralPath $rewindReqJson -Raw
   ```
+
+  核对父工程、摘要和步骤后执行 `./blenderctl.ps1 --jobs-dir $newJobsDir request $rewindReqJson`。重放会产生新候选。日志中的内存进度不能作为已保存的中间工程。若保存后仅查询失败，单独修正恢复文件里的查询。
 - **按指定顶点回退（`scripts/plan_vertex_rewind.py`）**：后续已经做了其他手调、只想撤回某次单步 `mesh.positions` 作业里的几个点时，用三方坐标比对生成反向坐标请求，自动保留后来的其他手调，遇冲突点自动停下提示。
   ```powershell
   $script = './.agents/skills\blender-hard-surface-modeling\scripts\plan_vertex_rewind.py'

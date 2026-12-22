@@ -73,6 +73,8 @@ def definition(tool, label, description, domains, topology_changes, parameters, 
         "repeat": "每次调用作用于当前选区和当前网格。拓扑操作后应按结果重建选区。"
         if topology_changes else "每次从当前网格和选区重新计算。",
     }
+    if tool in {"native.split_face", "native.loop_cut_slide"}:
+        result["repeat"] = "每次只执行一遍。请在改变拓扑后重新选择面。"
     if operator:
         result["native_operator"] = operator if "." in operator else f"mesh.{operator}"
     return result
@@ -391,7 +393,11 @@ def _native(spec, domain, selection, settings):
         del call["span"]
     if tool == "native.bridge":
         call.pop("corner_vertices")
-    return "FINISHED" if "FINISHED" in op("EXEC_DEFAULT", **call) else "CANCELLED"
+    outcome = op("EXEC_DEFAULT", **call)
+    if tool == "native.space_evenly" and "CANCELLED" in outcome:
+        raise ValueError("native.space_evenly cancelled. Check the selected edges and try an open chain. "
+                         "For a complete ring, preview it again and consider looptools.space.")
+    return "FINISHED" if "FINISHED" in outcome else "CANCELLED"
 
 
 def _set_edge_weight(obj, mesh, tool, edges, value):

@@ -12,7 +12,7 @@ from bpy.props import FloatProperty, StringProperty
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
-from . import selection, shell_tools
+from . import edit_scope, selection, shell_tools
 
 
 TOOL = "shell_panel_seat"
@@ -383,11 +383,13 @@ def _managed_part(name, role):
     item = bpy.data.objects.get(name) if isinstance(name, str) else None
     if not _scene_mesh(item) or item.library or item.override_library or not item.is_editable:
         raise ValueError(f"{role} must be an editable mesh object in the active view layer")
+    edit_scope.require_owner(item)
     mesh = item.data
     metadata = _seat_record(item)
     if (
         metadata["role"] != role or mesh.users != 1 or mesh.library or not mesh.is_editable
         or mesh.shape_keys or mesh.has_custom_normals or mesh.animation_data
+        or any(element.hide for seq in (mesh.vertices, mesh.edges, mesh.polygons) for element in seq)
         or item.modifiers or item.vertex_groups
         or _signature(mesh, generated=True) != metadata["signature"]
     ):
@@ -403,6 +405,7 @@ def execute(obj, tool, params):
     required = set(description["required"])
     if required - params.keys() or params.keys() - required - set(description["optional"]):
         raise ValueError(f"{tool} received missing or unexpected fields")
+    bpy.context.view_layer.update()
     mesh, points, epsilon = _guide(obj, creating=tool == TOOL)
     signature = _signature(mesh)
     current = {}
@@ -420,6 +423,14 @@ def execute(obj, tool, params):
             raise ValueError("Specify at least one dimension to resize")
         cover, cover_meta = _managed_part(params["cover"], "cover")
         base, base_meta = _managed_part(params["base"], "base")
+        # Both parts are originally created in the guide frame. Allow a rigid
+        # move of the assembly, never a re-fit against a displaced component.
+        for part in (cover, base):
+            if any(not math.isfinite(x) or abs(x - y) > 1e-6
+                   for actual, reference in zip(part.matrix_world, obj.matrix_world)
+                   for x, y in zip(actual, reference)):
+                raise ValueError(f"Stale seat placement: {part.name!r} moved relative to {obj.name!r}. "
+                                 "Review the current assembly before resizing.")
         if (
             cover_meta["assembly"] != base_meta["assembly"] or cover_meta["dimensions"] != base_meta["dimensions"]
             or cover_meta["selector"] != base_meta["selector"]
@@ -441,7 +452,9 @@ def execute(obj, tool, params):
             meshes.append(_make_mesh(name, geometry, epsilon))
         metadata = {
             "schema": 1, "assembly": assembly, "guide": obj.name, "guide_signature": signature,
-            "selector": selector, "dimensions": size,
+            # A signed, world-space preview is consumed on creation. On later
+            # resizes the guide mesh signature and the relative frames bind the parts.
+            "selector": {k: v for k, v in selector.items() if k != "region_sha256"}, "dimensions": size,
         }
         parts = []
         for role, name, data in zip(("cover", "base"), names, meshes):

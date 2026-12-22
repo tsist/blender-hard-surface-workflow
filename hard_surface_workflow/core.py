@@ -8,7 +8,7 @@ import uuid
 import bmesh
 import bpy
 
-from . import features, loop_tools, mesh_tools, quad_patch, selection
+from . import edit_scope, features, loop_tools, mesh_tools, quad_patch, selection
 from .dimensions import local_scale_report
 
 
@@ -69,6 +69,7 @@ def _available(obj):
             len(bpy.context.objects_in_mode) != 1 or bpy.context.edit_object != obj):
         raise ValueError('Finish editing other objects before changing this mesh')
     data = obj.data
+    edit_scope.require_owner(obj)
     if obj.library or obj.override_library or data.library or data.override_library:
         raise ValueError('Linked and overridden meshes require a local working copy')
     if data.shape_keys or data.animation_data or obj.animation_data:
@@ -264,17 +265,34 @@ def _check_scope(bm, marker, locked, pins, required_edges, required_faces, coord
             raise ValueError('A protected or out-of-selection face changed connectivity or winding')
 
 
-def _commit(obj, source, stage, coordinates_only):
+def _commit(obj, source, stage, coordinates_only, history=()):
     if coordinates_only:
         coords = [0.0] * (3 * len(stage.vertices))
         stage.vertices.foreach_get('co', coords)
-        source.vertices.foreach_set('co', coords)
-        # Preserve original custom data and datablock identity on positional edits.
-        for name in ('vertices', 'edges', 'polygons'):
-            src_domain = getattr(stage, name)
-            flags = [False] * len(src_domain)
-            src_domain.foreach_get('select', flags)
-            getattr(source, name).foreach_set('select', flags)
+        # RNA selection flags alone lose the active pick. Prepare the ordered
+        # selection on a detached copy of the ORIGINAL data, never commit the
+        # operator's scratch layers. Validate every reference before writing.
+        output = bmesh.new()
+        try:
+            output.from_mesh(source)
+            output.select_history.clear()
+            # Face and edge deselection can propagate to their vertices.
+            for name, attr in (('faces', 'polygons'), ('edges', 'edges'), ('verts', 'vertices')):
+                elements = getattr(output, name)
+                elements.ensure_lookup_table()
+                flags = [False] * len(elements)
+                getattr(stage, attr).foreach_get('select', flags)
+                for element, selected in zip(elements, flags):
+                    element.select = selected
+            for domain, index in history:
+                element = getattr(output, domain)[index]
+                if element.select:
+                    output.select_history.add(element)
+            for index, vertex in enumerate(output.verts):
+                vertex.co = coords[3*index:3*index+3]
+            output.to_mesh(source)
+        finally:
+            output.free()
     else:
         output = bmesh.new()
         try:
@@ -296,6 +314,8 @@ def execute(obj, tool, selector, params=None, repeat=1, protect=None, allow_expa
     spec = provider.describe(tool)
     if type(repeat) is not int or not 1 <= repeat <= MAX_REPEAT:
         raise ValueError(f'repeat must be an integer from 1 to {MAX_REPEAT}')
+    if tool == 'native.split_face' and repeat != 1:
+        raise ValueError('Split Face requires one pass. Select a resulting face before splitting again.')
     if tool == 'patch.quad_grid' and repeat != 1:
         raise ValueError('Patch replacement requires one pass; select its new topology before another edit')
     if tool == 'native.loop_cut_slide' and (repeat != 1 or allow_expansion):
@@ -313,11 +333,15 @@ def execute(obj, tool, selector, params=None, repeat=1, protect=None, allow_expa
             raise ValueError('Named guide-frame maintenance requires a single operation')
         # The maintenance provider validates explicit guide identity, stroke count and confirmation.
         return provider.run(tool, params)
-    selected = preview(obj, selector)
+    selected = preview(obj, selection.operation_selector(tool, selector))
     converting_strokes = not selected['indices'] and converts_strokes(tool, params)
     if selected['domain'] not in spec['domains'] or (not selected['indices'] and not converting_strokes):
         raise ValueError(f"{tool} requires a nonempty selection in {spec['domains']}")
-    protections = [preview(obj, s) for s in selectors or []]
+    # A protected edge pins its own points. It never drives a slide.
+    protections = [preview(obj, selection.operation_selector(None, s)) for s in selectors or []]
+    for index, region in enumerate(protections):
+        if not region['indices']:
+            raise ValueError(f'Stale or empty protection selector at protect[{index}]; recheck before editing')
     effective = {key: field['default'] for key, field in spec['parameters'].items() if 'default' in field}
     effective.update(params)
     if tool == 'native.bevel' and 'affect' not in params:
@@ -351,7 +375,10 @@ def execute(obj, tool, selector, params=None, repeat=1, protect=None, allow_expa
         for index in range(repeat):
             bm = _mesh(obj)
             if index and final_hash == selected['topology_sha256'] and spec.get('effect') != 'selection':
-                selection.apply(obj, selected)
+                # The initial preview was verified before staging. Later passes refer
+                # to coordinates produced inside this transaction, not to user edits.
+                selection.apply(obj, {k: v for k, v in selected.items()
+                                      if k not in ('region_sha256', 'slide_rails_sha256')})
             if not any(v.select for v in bm.verts) and not (index == 0 and converting_strokes):
                 raise ValueError(f'Pass {index+1} has no selected output from the preceding operation')
             _preflight_growth(bm, tool, effective)
@@ -368,6 +395,11 @@ def execute(obj, tool, selector, params=None, repeat=1, protect=None, allow_expa
             if len(bm.verts) > MAX_VERTICES or sum(len(f.verts) for f in bm.faces) > MAX_CORNERS:
                 raise ValueError('Result exceeds the edit budget')
             previous_hash, final_hash = final_hash, selection.topology_hash(obj)
+            # Blender may report overlapping loops as INFO and still finish.
+            # A grid fill must actually edit the topology before we commit.
+            if tool == 'native.grid_fill' and previous_hash == final_hash:
+                raise ValueError(f'native.grid_fill made no topology change on pass {index+1}. '
+                                 'Check the selected boundary and connecting loops before retrying.')
             restore_pins = previous_hash == final_hash and tool not in {
                 'align.axis', 'align.reference', 'mesh.snap_symmetry', 'align.plane'}
             _check_scope(bm, marker, locked, pins, edges, faces, restore_pins)
@@ -386,9 +418,13 @@ def execute(obj, tool, selector, params=None, repeat=1, protect=None, allow_expa
         moved = sorted(survivors - stationary)
         bm.verts.layers.int.remove(layer)
         bmesh.update_edit_mesh(stage, loop_triangles=True, destructive=True)
-        _mode('OBJECT')
         coords_only = (tool.startswith(('looptools.', 'edgeflow.', 'align.')) or spec.get('coordinates_only',False)) and final_hash == selected['topology_sha256']
-        _commit(obj, source, stage, coords_only)
+        history = []
+        if coords_only:
+            domains = {bmesh.types.BMVert: 'verts', bmesh.types.BMEdge: 'edges', bmesh.types.BMFace: 'faces'}
+            history = [(domains[type(el)], el.index) for el in bm.select_history if el.select]
+        _mode('OBJECT')
+        _commit(obj, source, stage, coords_only, history)
     if tool == 'native.loop_cut_slide':
         results[0]['output_selector'] = {
             'kind': 'indices', 'domain': 'EDGE', 'indices': results[0]['cut_edges'],

@@ -1,6 +1,8 @@
 """Native operator panels for hard-surface modifiers."""
 
-from math import tau
+from array import array
+import json
+from math import copysign, tau
 
 import bpy
 from bpy.props import BoolProperty, BoolVectorProperty, EnumProperty, FloatProperty, FloatVectorProperty
@@ -48,7 +50,8 @@ _UI_FIELDS = {
     "DECIMATE": [("decimate_type", "decimate_mode", "模式"), ("ratio", "ratio", "比例"),
                  ("angle_limit", "limit_angle", "角度限制"), ("iterations", "iterations", "迭代次数")],
     "TRIANGULATE": [("quad_method", "quad_method", "四边面方法"), ("ngon_method", "ngon_method", "多边面方法"),
-                    ("min_vertices", "min_vertices", "最少顶点数")],
+                    ("min_vertices", "min_vertices", "最少顶点数"),
+                    ("keep_custom_normals", "keep_custom_normals", "保留自定义法线")],
     "DATA_TRANSFER": [("object", "reference_name", "源网格"), ("mix_factor", "ratio", "混合系数")],
 }
 _TRANSFER_DATA = {
@@ -64,12 +67,14 @@ def _mesh_active(context):
     return obj is not None and obj.type == "MESH" and obj.mode == "OBJECT"
 
 
-def _call(operator, context, tool, params, message=None):
+def _call(operator, context, tool, params, message=None, *, hide_cutter_render=False):
     try:
-        outcome = stack_tools.execute(context.object, tool, params)
+        outcome = stack_tools.execute(context.object, tool, params, hide_cutter_render=hide_cutter_render)
     except (ValueError, TypeError, RuntimeError) as error:
         operator.report({"ERROR"}, str(error))
         return {"CANCELLED"}
+    if outcome.get("warning"):
+        operator.report({"WARNING"}, outcome["warning"])
     if message:
         operator.report({"INFO"}, message(outcome) if callable(message) else message)
     elif "array_step" in outcome:
@@ -118,14 +123,16 @@ class HSW_OT_stack_params(bpy.types.Operator):
     method: EnumProperty(name="方法", items=[(item, item.title(), "") for item in ("TWIST", "BEND", "TAPER", "STRETCH")])
     weld_mode: EnumProperty(name="模式", items=[("ALL", "全部", ""), ("CONNECTED", "Connected", "")])
     reference_name: StringProperty(name="引用物体")
-    strength: FloatProperty(name="强度", default=1, min=0, max=1)
+    strength: FloatProperty(name="强度", default=1, soft_min=0, soft_max=1)
     factor: FloatProperty(name="系数", default=0.25)
     weight: IntProperty(name="权重", min=1, max=100, default=50)
     expected_index: IntProperty(options={"HIDDEN"}, default=-1)
+    dialog_state: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     ratio: FloatProperty(name="系数", min=0, max=1, default=0.5)
     limit_angle: FloatProperty(name="角度限制", min=0, max=tau, default=0.0873, unit="ROTATION", subtype="ANGLE")
     iterations: IntProperty(name="迭代次数", min=0, max=32, default=1)
     min_vertices: IntProperty(name="最少顶点数", min=3, max=1000, default=4)
+    keep_custom_normals: BoolProperty(name="保留自定义法线", default=False, options={"SKIP_SAVE"})
     decimate_mode: EnumProperty(name="模式", items=[(x, x.title(), "") for x in ("COLLAPSE", "UNSUBDIV", "DISSOLVE")])
     quad_method: EnumProperty(name="四边面方法", items=[(x, x.replace("_", " ").title(), "") for x in (
         "BEAUTY", "FIXED", "FIXED_ALTERNATE", "SHORTEST_DIAGONAL", "LONGEST_DIAGONAL")])
@@ -137,6 +144,11 @@ class HSW_OT_stack_params(bpy.types.Operator):
     def poll(cls, context):
         return _mesh_active(context)
 
+    def _read_dialog(self):
+        if self.action != "UPDATE" or not self.dialog_state:
+            return None, {}
+        return json.loads(self.dialog_state)
+
     def invoke(self, context, event):
         if self.action == "UPDATE":
             mod = context.object.modifiers.get(self.modifier_name)
@@ -145,11 +157,16 @@ class HSW_OT_stack_params(bpy.types.Operator):
                 return {"CANCELLED"}
             self.modifier_type = mod.type
             self.expected_index = context.object.modifiers.find(mod.name)
+            # Assignment marks every property as set and can clamp native values.
+            # Keep both the source and the displayed value, including for redo.
+            fields = {}
             for rna, ui, _ in _UI_FIELDS[mod.type]:
                 value = getattr(mod, rna)
                 if ui == "reference_name":
                     value = value.name if value else ""
                 setattr(self, ui, value)
+                fields[ui] = (stack_tools._value(value), stack_tools._value(getattr(self, ui)))
+            self.dialog_state = json.dumps([[context.object.session_uid, mod.persistent_uid], fields])
         return context.window_manager.invoke_props_dialog(self)
 
     def _fields(self):
@@ -166,6 +183,7 @@ class HSW_OT_stack_params(bpy.types.Operator):
             layout.prop(self, "modifier_type")
         else:
             layout.label(text=self.modifier_name)
+        _, initial = self._read_dialog()
         for _, ui, label in self._fields():
             if (ui == "vector" and not self.constant) or (ui == "relative_vector" and not self.relative):
                 continue
@@ -183,6 +201,8 @@ class HSW_OT_stack_params(bpy.types.Operator):
                 layout.prop_search(self, ui, context.object.data, "attributes", text=label)
             else:
                 layout.prop(self, ui, text=label)
+            if ui in initial and initial[ui][0] != initial[ui][1]:
+                layout.label(text=f"{label}原值为 {initial[ui][0]}，未调整时保留原值", icon="INFO")
         if self.modifier_type == "SOLIDIFY":
             from .dimensions import local_scale_report
             if local_scale_report(context.object)["nonuniform"]:
@@ -197,10 +217,26 @@ class HSW_OT_stack_params(bpy.types.Operator):
     def execute(self, context):
         kind = self.modifier_type
         values = {}
+        owner, initial = self._read_dialog()
+        if initial:
+            mod = context.object.modifiers.get(self.modifier_name)
+            if not mod or mod.type != kind or owner != [context.object.session_uid, mod.persistent_uid]:
+                self.report({"ERROR"}, "活动物体或修改器已变更，请重新打开参数面板")
+                return {"CANCELLED"}
         for rna, ui, _ in self._fields():
             if self.action == "UPDATE" and not self.properties.is_property_set(ui):
                 continue
             value = getattr(self, ui)
+            if initial:
+                source, displayed = initial[ui]
+                if stack_tools._value(value) == displayed:
+                    continue
+                current = stack_tools._value(getattr(mod, rna))
+                if current is None and ui == "reference_name":
+                    current = ""
+                if current != source:
+                    self.report({"ERROR"}, f"{self.modifier_name}.{rna} 已变更，请重新打开参数面板")
+                    return {"CANCELLED"}
             if ui == "reference_name" and not value:
                 if kind == "MIRROR":
                     value = None
@@ -210,6 +246,9 @@ class HSW_OT_stack_params(bpy.types.Operator):
             if ui in {"axes", "vector", "relative_vector"}:
                 value = list(value)
             values[rna] = value
+        if initial and not values:
+            self.report({"INFO"}, "没有修改参数")
+            return {"CANCELLED"}
         if kind == "ARRAY":
             mod = context.object.modifiers.get(self.modifier_name) if self.action == "UPDATE" else None
             for switch, vector in (("use_constant_offset", "constant_offset_displace"),
@@ -237,6 +276,11 @@ class HSW_OT_stack_params(bpy.types.Operator):
                                                  "type": kind, "settings": values})
 
 
+def _boolean_targets(context):
+    return sorted([obj.session_uid, obj.data.session_uid] for obj in context.selected_objects
+                  if obj.type == "MESH")
+
+
 class HSW_OT_stack_boolean(bpy.types.Operator):
     bl_idname = "hard_surface.stack_boolean"
     bl_label = "可编辑布尔"
@@ -253,6 +297,7 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
     intersection_name: StringProperty(name="交集副本名称")
     collection_name: StringProperty(name="输出集合")
     expected_cutter: StringProperty(options={"HIDDEN"})
+    dialog_targets: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     expected_index: IntProperty(options={"HIDDEN"}, default=-1)
 
     @classmethod
@@ -274,6 +319,9 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
             self.modifier_name = "Hard Surface Slice"
         if self.action == "CONSUMERS":
             return self.execute(context)
+        obj = context.object
+        self.dialog_targets = json.dumps([[obj.session_uid, obj.data.session_uid],
+                                          _boolean_targets(context) if self.action == "BATCH" else []])
         return context.window_manager.invoke_props_dialog(self)
 
     def draw(self, context):
@@ -292,11 +340,7 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
         layout.prop(self, "hide_cutter_render")
 
     def _cut(self, context, tool, params, message=None):
-        result = _call(self, context, tool, params, message)
-        cutter = bpy.data.objects.get(self.cutter_name)
-        if result == {"FINISHED"} and self.hide_cutter_render and cutter and cutter.is_editable:
-            cutter.hide_render = True
-        return result
+        return _call(self, context, tool, params, message, hide_cutter_render=self.hide_cutter_render)
 
     def execute(self, context):
         if self.action == "CONSUMERS":
@@ -304,6 +348,13 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
                 names = [f"{row['object']} / {row['modifier']}" for row in result["consumers"]]
                 return ", ".join(names) if names else "没有引用此切刀的布尔修改器"
             return _call(self, context, "boolean_consumers", {}, describe)
+        if self.dialog_targets:
+            active, targets = json.loads(self.dialog_targets)
+            obj = context.object
+            if (active != [obj.session_uid, obj.data.session_uid] or
+                    self.action == "BATCH" and self.use_selection and targets != _boolean_targets(context)):
+                self.report({"ERROR"}, "布尔目标或所选网格已变化，请重新核对并打开布尔面板")
+                return {"CANCELLED"}
         if not self.cutter_name:
             self.report({"ERROR"}, "请选择切刀物体")
             return {"CANCELLED"}
@@ -325,12 +376,21 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
         return self._cut(context, "boolean_batch", params)
 
 
+_RNA_TAU = array("f", [tau])[0]
+
+
+def _preset_angle(angle):
+    # FloatProperty rounds tau just above the preset limit. Match only that
+    # float32 value so both neighboring values still reach validation unchanged.
+    return copysign(tau, angle) if abs(angle) == _RNA_TAU else angle
+
+
 class HSW_OT_stack_preset(bpy.types.Operator):
     bl_idname = "hard_surface.stack_preset"
     bl_label = "阵列与回转"
     bl_options = {"REGISTER", "UNDO"}
 
-    tool: EnumProperty(items=[("array_linear", "线性阵列", ""), ("array_radial", "Radial Array", ""),
+    tool: EnumProperty(items=[("array_linear", "线性阵列", ""), ("array_radial", "环形阵列", ""),
                              ("revolve", "截面回转", "")], options={"HIDDEN"})
     modifier_name: StringProperty(name="名称")
     count: IntProperty(name="数量", min=2, max=1000, default=4)
@@ -339,6 +399,12 @@ class HSW_OT_stack_preset(bpy.types.Operator):
     axis: EnumProperty(name="轴向", items=AXES, default="Z")
     angle: FloatProperty(name="角度", default=tau, unit="ROTATION", subtype="ANGLE")
     steps: IntProperty(name="步数", min=3, max=512, default=32)
+    merge_neighbors: BoolProperty(name="合并相邻副本", default=False,
+                                  description="按局部距离合并相邻扇区的边界点。独立零件请关闭")
+    merge_threshold: FloatProperty(name="合并距离", default=0.00001, min=0.000001, unit="LENGTH",
+                                   subtype="DISTANCE", precision=6)
+    use_merge_vertices_cap: BoolProperty(name="合并首尾", default=False,
+                                         description="整圈时同时合并第一段和最后一段。请检查求值网格开边")
 
     @classmethod
     def poll(cls, context):
@@ -361,6 +427,14 @@ class HSW_OT_stack_preset(bpy.types.Operator):
         if self.tool != "array_linear":
             layout.prop(self, "axis")
             layout.prop(self, "angle")
+        if self.tool == "array_radial":
+            layout.prop(self, "merge_neighbors")
+            if self.merge_neighbors:
+                layout.prop(self, "merge_threshold")
+                if abs(_preset_angle(self.angle)) == tau:
+                    layout.prop(self, "use_merge_vertices_cap")
+                elif self.use_merge_vertices_cap:
+                    layout.label(text="非整圈仅合并相邻副本", icon="INFO")
         if self.tool == "revolve":
             layout.prop(self, "steps")
 
@@ -369,9 +443,15 @@ class HSW_OT_stack_preset(bpy.types.Operator):
         if self.tool == "array_linear":
             params.update(count=self.count, offset=list(self.vector))
         elif self.tool == "array_radial":
-            params.update(count=self.count, axis=self.axis, pivot=list(self.vector), angle=self.angle)
+            angle = _preset_angle(self.angle)
+            params.update(count=self.count, axis=self.axis, pivot=list(self.vector), angle=angle)
+            if self.merge_neighbors:
+                params["merge_threshold"] = self.merge_threshold
+                # A hidden option from the last dialog must never weld a partial arc.
+                if abs(angle) == tau and self.use_merge_vertices_cap:
+                    params["use_merge_vertices_cap"] = True
         else:
-            params.update(axis=self.axis, angle=self.angle, steps=self.steps)
+            params.update(axis=self.axis, angle=_preset_angle(self.angle), steps=self.steps)
         return _call(self, context, self.tool, params)
 
 

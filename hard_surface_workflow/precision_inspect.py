@@ -92,14 +92,22 @@ class _Solid:
                 return None
         h = np.cross(direction, self.edge_b)
         inv = 1 / np.where(transversal, det * self.area2, 1.)
-        cross = np.cross(offset, self.edge_a)
+        # One barycentric coordinate rejects most faces on a dense surface. Keep
+        # the full signed line, the original face order and the coplanar test above.
         u = inv * np.einsum("ij,ij->i", offset, h)
-        v = inv * np.einsum("ij,j->i", cross, direction)
-        inside = transversal & (np.minimum(np.minimum(u, v), 1 - u - v) >= -1e-9)
-        indices = np.flatnonzero(inside)
-        values = (inv * np.einsum("ij,ij->i", self.edge_b, cross))[indices]
+        # With v and 1-u-v both >= -1e-9, u cannot exceed 1+2e-9. Leave slack
+        # here and let the original three-coordinate test decide ties.
+        ids = np.flatnonzero(transversal & (u >= -1e-9) & (u <= 1 + 3e-9))
+        if not len(ids):
+            return []
+        cross = np.cross(offset[ids], self.edge_a[ids])
+        u = u[ids]
+        v = inv[ids] * np.einsum("ij,j->i", cross, direction)
+        inside = np.minimum(v, 1 - u - v) >= -1e-9
+        indices = ids[inside]
         if not len(indices):
             return []
+        values = inv[indices] * np.einsum("ij,ij->i", self.edge_b[indices], cross[inside])
         order = values.argsort()
         distances = values[order]
         signs = np.sign(det[indices[order]])
@@ -189,6 +197,101 @@ def _axis_paths(solid, point, normal, bearings, radius, window):
             "other_blocked_or_ambiguous_rays": [row for row in observations[1:] if row["status"] != "clear"]}
 
 
+def _polygon_edges(vertices, counts):
+    """Successors in each packed convex polygon, including a segment or a single point."""
+    columns = np.arange(vertices.shape[1])
+    edges = columns < counts[:, None]
+    nxt = np.where(columns + 1 < counts[:, None], columns + 1, 0)
+    return edges, vertices[np.arange(len(vertices))[:, None], nxt]
+
+
+def _clip_axial(vertices, counts, plane, keep_above):
+    """Clip a batch of convex polygons at one station, retaining newly cut edges."""
+    active, end = _polygon_edges(vertices, counts)
+    a, b = vertices[:, :, 2] - plane, end[:, :, 2] - plane
+    keep = active & ((a >= 0) if keep_above else (a <= 0))
+    if np.array_equal(active, keep):
+        return vertices, counts
+    cut = active & (((a < 0) & (b > 0)) | ((a > 0) & (b < 0)))
+    # Emit each retained vertex before the intersection on its outgoing edge.
+    total = (keep + cut.astype(np.int32)).cumsum(axis=1)
+    out = np.zeros((len(vertices), vertices.shape[1] + 1, 3))
+    row = np.nonzero(keep)[0]
+    out[row, total[keep] - 1 - cut[keep]] = vertices[keep]
+    row = np.nonzero(cut)[0]
+    fractions = a[cut] / (a[cut] - b[cut])
+    out[row, total[cut] - 1] = vertices[cut] + fractions[:, None] * (end[cut] - vertices[cut])
+    out[row, total[cut] - 1, 2] = plane
+    return out, total[:, -1]
+
+
+def _window_surface(solid, point, basis, window, radius, center):
+    """Inspect the triangulated wall at the specified axis, not the fitted section centres."""
+    if center["status"] == "blocked":
+        return {"status": "center_blocked"}
+    if center["status"] != "clear":
+        return {"status": "unverified_center"}
+    start, end = window
+    # EPS is a numerical band, not a tolerance assigned to a physical fit.
+    magnitude = max(np.max(np.abs(solid.points)), np.max(np.abs(point)), abs(start), abs(end), radius)
+    roundoff = 64 * np.finfo(float).eps * float(magnitude)
+    tol = max(EPS, roundoff)
+    if end - start <= max(EPS, 2 * roundoff):
+        return {"status": "unverified_window", "tolerance_mm": tol}
+
+    best, witness = math.inf, None
+    # Each triangle is visited once, in addition to the existing ray budget. At most five
+    # vertices survive clipping. Work on small batches even on a dense evaluated surface.
+    for offset in range(0, len(solid.faces), 4096):
+        faces = (solid.faces[offset:offset + 4096] - point) @ basis.T
+        z = faces[:, :, 2]
+        # Use the same closed bounds during filtering and clipping. Matrix multiplication
+        # may move a tip exactly on an oblique end plane a few ulps outside the window.
+        # Only pull *outside* tips in. Snapping a valid interior point to the end
+        # can erase a long chord when an edge is almost parallel to the plane.
+        z[(z < start) & (start - z <= roundoff)] = start
+        z[(z > end) & (z - end <= roundoff)] = end
+        ids = np.flatnonzero((z.max(axis=1) >= start) & (z.min(axis=1) <= end))
+        if not len(ids):
+            continue
+        q, n = _clip_axial(faces[ids], np.full(len(ids), 3), start, True)
+        q, n = _clip_axial(q, n, end, False)
+        active, nxt = _polygon_edges(q, n)
+        # If the axis is inside a projected polygon, its distance to the surface is zero.
+        # This includes hits at a window end which a positive-length occupancy test can miss.
+        cross = q[:, :, 0] * nxt[:, :, 1] - q[:, :, 1] * nxt[:, :, 0]
+        edge = active & np.any(q[:, :, :2] != nxt[:, :, :2], axis=2)
+        inside = ((edge.sum(axis=1) >= 3) &
+                  (np.all(~edge | (cross > 0), axis=1) | np.all(~edge | (cross < 0), axis=1)))
+        if np.any(inside):
+            return {"status": "axis_on_surface", "triangle": int(offset + ids[inside][0]),
+                    "min_axis_distance_mm": 0., "radial_margin_mm": -radius, "tolerance_mm": tol}
+
+        # Otherwise the closest point is on an edge, including either slab cut. A projected
+        # point needs no division. Interpolate z as well to report the 3D witness.
+        step = nxt - q
+        xy, vector = q[:, :, :2], step[:, :, :2]
+        squared = np.einsum("ijk,ijk->ij", vector, vector)
+        along = -np.einsum("ijk,ijk->ij", xy, vector)
+        fraction = np.divide(along, squared, out=np.zeros_like(along), where=squared > 0)
+        closest = q + np.clip(fraction, 0, 1)[:, :, None] * step
+        dist = np.where(active, np.hypot(closest[:, :, 0], closest[:, :, 1]), np.inf)
+        row, col = np.unravel_index(np.argmin(dist), dist.shape)
+        if dist[row, col] < best:
+            best = float(dist[row, col])
+            local = closest[row, col]
+            witness = {"triangle": int(offset + ids[row]), "station_mm": float(local[2]),
+                       "point_mm": (point + local @ basis).tolist()}
+
+    if witness is None:
+        return {"status": "no_surface_in_window"}
+    margin = best - radius
+    status = ("surface_inside_radius" if margin < -tol else
+              "surface_outside_radius" if margin > tol else "within_tolerance")
+    return {**witness, "status": status, "min_axis_distance_mm": best,
+            "radial_margin_mm": margin, "tolerance_mm": tol}
+
+
 def _bore(solid, item):
     normal = np.array(item["direction"])
     guide = np.eye(3)[np.argmin(np.abs(normal))]
@@ -201,6 +304,15 @@ def _bore(solid, item):
     sections = [{"station_mm": station, **_section(solid, point + station * normal, bearings, item["max_radius_mm"])}
                 for station in item["stations_mm"]]
     path = _axis_paths(solid, point, normal, bearings, item["through_radius_mm"], item["axial_window_mm"])
+    if item["through_radius_mm"] > 0:
+        path["surface_limit"] = _window_surface(
+            solid, point, np.array([first, second, normal]), item["axial_window_mm"],
+            item["through_radius_mm"], path["center_ray"])
+        path["surface_limit"]["scope"] = (
+            "One mesh and pose. Minimum axis distance on the triangulated surface in the closed axial "
+            "window. Margin is distance minus requested radius. Endpoints within floating-point "
+            "roundoff count as on the window. Sampled rays are reported separately. "
+            "Not a solid certification, fit tolerance or motion check.")
     bounded = [row for row in sections if row["status"] == "measured"]
     status = "measured" if len(bounded) == len(sections) else "section_unverified"
     if status != "measured" and path["status"] == "clear_on_samples":

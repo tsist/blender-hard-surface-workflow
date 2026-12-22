@@ -11,7 +11,8 @@ from bpy_extras import view3d_utils
 from mathutils import Matrix, Vector
 from mathutils.geometry import tessellate_polygon
 
-from . import stack_tools
+from . import edit_scope, stack_tools
+from .geometry_audit import _evaluated_mesh
 
 
 TOOL = "surface_path_cutter"
@@ -179,17 +180,16 @@ def _closed_volume(mesh, label):
 
 def _evaluated(target, direction, origin, closed):
     bpy.context.view_layer.update()
-    item = target.evaluated_get(bpy.context.evaluated_depsgraph_get())
-    matrix = item.matrix_world
-    _validate_matrix(matrix)
-    mesh = item.data
-    if not 3 <= len(mesh.vertices) <= _MAX_TARGET_VERTICES or not mesh.polygons:
-        raise ValueError(f"Evaluated target requires faces and 3–{_MAX_TARGET_VERTICES:,} vertices")
-    positions = [(matrix @ vertex.co - origin).dot(direction) for vertex in mesh.vertices]
-    if not all(math.isfinite(position) for position in positions):
-        raise ValueError("Evaluated target has nonfinite coordinates")
-    volume = _closed_volume(mesh, "Evaluated target") * abs(matrix.to_3x3().determinant()) if closed else None
-    return min(positions), max(positions), volume
+    with _evaluated_mesh(target) as (item, mesh):
+        matrix = item.matrix_world
+        _validate_matrix(matrix)
+        if not 3 <= len(mesh.vertices) <= _MAX_TARGET_VERTICES or not mesh.polygons:
+            raise ValueError(f"Evaluated target requires faces and 3–{_MAX_TARGET_VERTICES:,} vertices")
+        positions = [(matrix @ vertex.co - origin).dot(direction) for vertex in mesh.vertices]
+        if not all(math.isfinite(position) for position in positions):
+            raise ValueError("Evaluated target has nonfinite coordinates")
+        volume = _closed_volume(mesh, "Evaluated target") * abs(matrix.to_3x3().determinant()) if closed else None
+        return min(positions), max(positions), volume
 
 
 def _cutter_mesh(name, profile, direction, low, high, matrix):
@@ -315,6 +315,12 @@ def execute(target, tool, params):
     cutter = bpy.data.objects.get(name)
     if update != (cutter is not None):
         raise ValueError("Use an unused cutter name or explicitly update the existing managed object")
+    if operation == "DIFFERENCE":
+        edit_scope.require_owner(target)
+    if update:
+        edit_scope.require_owner(cutter)
+    else:
+        edit_scope.require_destination(bpy.context.scene.collection)
     bpy.context.view_layer.update()
     modifier = _update_target(cutter, target, curve, operation) if update else None
     profile = _profile(_points(curve), direction)

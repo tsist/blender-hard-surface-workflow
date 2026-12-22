@@ -206,6 +206,71 @@ def _coincident_boundaries(mesh, boundary, tolerance, mm_per_unit, add, coverage
     })
 
 
+_CHECKS = {
+    "direction": ("路径转角", "对", "四张四边面围成的内部四价顶点处的对边转角"),
+    "spacing": ("路径间距", "对", "四张四边面围成的内部四价顶点处的连续边长比"),
+    "cross_spacing": ("横向间距", "条边", "相邻两张四边面共边两端的投影宽度比"),
+    "coincidence": ("边界重合", "条边", "同层可见单面边的中点筛选与两端点核对"),
+}
+
+
+def _check_coverage(result):
+    """Keep the numeric coverage contract intact. Counts are not pass/fail flags."""
+    coverage, limits = result["coverage"], result["limits"]
+    checks = coverage["checks"] = {}
+
+    def record(key, checked, status, reason="", remedy=""):
+        label, unit, scope = _CHECKS[key]
+        checks[key] = {"label": label, "unit": unit, "scope": scope, "checked": checked,
+                       "status": status, "reason": reason, "remedy": remedy}
+
+    if result["status"] == "skipped":
+        for key in _CHECKS:
+            record(key, 0, "skipped", f"元素数 {coverage['element_count']} 超过预算 {limits['max_elements']}",
+                   "提高元素预算或分件预扫。")
+        return
+
+    hidden = any(coverage["hidden"].values())
+    routes, cross = coverage["route_measurements"], coverage["cross_spacing"]
+    for key in ("direction", "spacing", "cross_spacing"):
+        if key == "cross_spacing":
+            checked, invalid = cross["checked_edges"], cross["unmeasurable_edges"]
+            missing = "没有两侧均为四边面的可见共边"
+            remedy = "核对相邻四边面或量取截面。"
+        else:
+            checked, invalid = routes["checked_pairs"], routes["unmeasurable_pairs"]
+            missing = "可见四边面中没有能配对的内部四价顶点"
+            remedy = "改用边环追踪或对照参考逐段量取。"
+        if invalid:
+            record(key, checked, "partial" if checked else "no_samples",
+                   f"退化几何导致 {invalid} 个样本无法测量", "检查零长边和塌陷面后重扫。")
+        elif not checked:
+            coverage["unverified"].append("no_samples_" + key)
+            record(key, 0, "no_samples", missing, "取消隐藏后重扫。" if hidden else remedy)
+        elif hidden:
+            record(key, checked, "partial", "已略过隐藏元素及其邻域", "取消隐藏后重扫。")
+        else:
+            record(key, checked, "measured")
+
+    boundary = coverage["coincidence"]
+    indexed = boundary["indexed_boundary_edges"]
+    if boundary["pair_budget_exhausted"]:
+        record("coincidence", indexed, "partial",
+               f"达到 {boundary['candidate_pair_checks']} 对预算，余 {boundary['incomplete_boundary_edges']} 条边未查完",
+               "分区复查密集边界，保留接缝两侧。")
+    elif boundary["unindexable_boundary_edges"]:
+        record("coincidence", indexed, "partial", "部分边界无法建立空间索引", "核对坐标和重合容差。")
+    elif hidden:
+        record("coincidence", indexed, "partial", "已略过隐藏元素及其邻域", "取消隐藏后重扫。")
+    elif not indexed:
+        record("coincidence", 0, "not_applicable", "没有可见单面边", "跨物体接缝需另做装配检查。")
+    elif not boundary["candidate_pair_checks"]:
+        record("coincidence", indexed, "screened", "中点筛选后没有待比较的边对", "局部搭接或跨件接缝需另查。")
+    else:
+        record("coincidence", indexed, "measured")
+    checks["coincidence"]["candidate_pair_checks"] = boundary["candidate_pair_checks"]
+
+
 def scan(mesh, settings):
     """Return review signals and observed coverage; acceptance stays with the reviewer."""
     limits = _limits(settings)
@@ -224,6 +289,7 @@ def scan(mesh, settings):
         result["status"] = "skipped"
         coverage["unverified"] = ["element_budget"]
         coverage["scanned"] = dict.fromkeys(counts, 0)
+        _check_coverage(result)
         return result
 
     mm_per_unit = mesh.scale_length * 1000.0
@@ -383,6 +449,9 @@ def scan(mesh, settings):
 
     result["candidate_counts"] = dict(sorted(candidate_counts.items()))
     result["omitted_candidate_count"] = sum(candidate_counts.values()) - len(result["candidates"])
+    if result["omitted_candidate_count"]:
+        coverage["candidate_limit_reason"] = "已达候选显示上限，分项总数仍含未显示项。提高候选上限或分件定位。"
+    _check_coverage(result)
     if unverified or result["omitted_candidate_count"]:
         result["status"] = "partial"
     return result

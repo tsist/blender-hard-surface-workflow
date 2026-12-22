@@ -47,6 +47,11 @@ import math
 
 import bmesh
 import bpy
+
+if "." in __package__:
+    from .. import edit_scope
+else:  # Standalone tests add the extension root to sys.path.
+    import edit_scope
 from mathutils import Matrix, Vector
 
 
@@ -567,6 +572,7 @@ def _collection(obj, name):
             raise ValueError(f"Collection is outside the current scene: {name!r}")
     if result.library or result.override_library or not result.is_editable:
         raise ValueError(f"Destination collection is read-only: {result.name!r}")
+    edit_scope.require_destination(result)
     return result
 
 
@@ -1558,6 +1564,7 @@ def _handler_work_plane_update(target, params, state):
     target = _target_mesh(target, write=False)
     name = _name(params["name"], "Work plane name")
     obj = _require_work_plane(name, editable=True, validate_transform=False)
+    edit_scope.require_owner(obj)
     old_spec = _plane_spec_from_object(obj)
     old_snapshot = _snapshot_props(obj, _PLANE_PROPS)
     old_matrix = obj.matrix_world.copy()
@@ -1694,15 +1701,16 @@ def _cutter_result(obj, spec, dimensions, stats, signature, *, action,
         "plane_created": plane_created,
         "matrix": _matrix_list(obj.matrix_world),
         "dimensions": dimensions,
-        "mesh_stats": stats,
         "signature": signature,
         "spec": spec,
         "data_users": data_users,
         "independent_data": data_users <= 1,
-        "face_winding": "OUTWARD" if stats.get("outward") else "CHECK",
         "consumers": _consumers(obj),
         "generation": int(obj.get(_GENERATION, 0)),
     }
+    if stats is not None:
+        result["mesh_stats"] = stats
+        result["face_winding"] = "OUTWARD" if stats.get("outward") else "CHECK"
     if previous is not None:
         result["before"] = previous
     if extra:
@@ -1745,6 +1753,11 @@ def _clone_cutter(target, params, state):
     if mesh.library or mesh.override_library:
         raise ValueError("Cloned cutter mesh must be local")
     state["undo"].append(lambda: _remove_mesh(mesh))
+    # Copying an existing cutter needs valid data, not a fresh geometry audit.
+    if not mesh.vertices:
+        raise ValueError("Mesh is empty")
+    if any(not math.isfinite(value) for vertex in mesh.vertices for value in vertex.co):
+        raise ValueError("Mesh contains non-finite coordinates")
     collection = _collection(source, params.get("collection"))
     signature = source.get(_SIGNATURE)
     if not isinstance(signature, str) or len(signature) != 64:
@@ -1757,7 +1770,7 @@ def _clone_cutter(target, params, state):
     obj = _install_cutter_object(name, mesh, source.matrix_world.copy(), source_spec,
                                  dimensions, state, collection, signature, generation)
     return _cutter_result(obj, source_spec, dimensions,
-                          _mesh_stats(mesh), _signature(mesh), action="CLONE",
+                          None, _signature(mesh), action="CLONE",
                           extra={"cloned_from": source.name, "source_unchanged": True,
                                  "target": target.name})
 
@@ -1843,6 +1856,7 @@ def _copy_cutter_from_spec(source, spec, params, mesh, dimensions, stats, state)
 
 def _replace_cutter_mesh(cutter, spec, dimensions, stats, mesh, state,
                          *, shared_data, discarded_user_edits, action):
+    edit_scope.require_owner(cutter)
     old_mesh = cutter.data
     old_signature = cutter.get(_SIGNATURE)
     old_dimensions = _cutter_dimensions_from_object(cutter)
@@ -1925,7 +1939,10 @@ def _handler_dimension_resize(target, params, state):
     data_users = raw_data_users - int(bool(cutter.data.use_fake_user))
     shared_data = data_users > 1
     unlink_shared = _bool(params.get("unlink_shared", False), "unlink_shared")
-    if shared_data and policy != USER_EDIT_COPY and not unlink_shared:
+    # COPY only forks a manually edited cutter. All in-place resizes need
+    # explicit permission to detach a shared mesh, even when COPY is selected.
+    copy_edited = user_edited and policy == USER_EDIT_COPY
+    if shared_data and not copy_edited and not unlink_shared:
         _remove_mesh(mesh)
         raise ValueError(
             f"Cutter {cutter.name!r} shares mesh data with {data_users - 1} other user(s); "
@@ -1934,7 +1951,7 @@ def _handler_dimension_resize(target, params, state):
     new_spec = deepcopy(old_spec)
     new_spec["params"] = new_params
     new_spec["plane_matrix"] = _matrix_list(cutter.matrix_world)
-    if user_edited and policy == USER_EDIT_COPY:
+    if copy_edited:
         return _copy_cutter_from_spec(cutter, new_spec, params, mesh, dimensions,
                                       stats, state)
 

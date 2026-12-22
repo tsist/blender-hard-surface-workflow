@@ -5,11 +5,13 @@ import hashlib
 import json
 import math
 import re
+import struct
 
 import bmesh
 import bpy
 
 
+from . import edit_scope
 from .selector_spec import (
     DOMAINS, FACE_DIRECTION, FINGERPRINT, SELECT_MODES, SELECTOR_SCHEMA, TYPE_DOMAIN, _SELECTORS,
 )
@@ -286,6 +288,12 @@ def _selector_domain(selector):
     domain = selector.get("domain", TYPE_DOMAIN.get(kind))
     if not isinstance(domain, str) or domain not in shape["properties"]["domain"]["enum"]:
         raise ValueError(f"{kind} cannot resolve selection domain {domain!r}")
+    if "slide_rails_sha256" in selector:
+        if domain != "EDGE" or "region_sha256" not in selector:
+            raise ValueError("A slide rail lock requires a signed EDGE selection")
+        stamp = selector["slide_rails_sha256"]
+        if not isinstance(stamp, str) or not re.fullmatch(FINGERPRINT["pattern"], stamp):
+            raise ValueError("slide_rails_sha256 must be a lower-case SHA-256 hex digest")
     return kind, domain
 
 
@@ -293,12 +301,182 @@ def _check_fingerprint(expected, actual):
     if not isinstance(expected, str) or re.fullmatch(FINGERPRINT["pattern"], expected) is None:
         raise ValueError("topology_sha256 must be a lower-case SHA-256 hex digest")
     if expected != actual:
-        raise ValueError(f"Stale topology_sha256: expected {expected}, current {actual}")
+        raise ValueError(
+            f"Stale topology_sha256: expected {expected}, current {actual}. "
+            "Preview the control cage selection again. For CLI edits use flow_selection.commit_selector. "
+            "face_flow.identity.topology_sha256 uses a different format."
+        )
+
+
+def _region_digest(obj, mesh, domain, indices, topology, history):
+    """Bind selected coordinates and transform without freezing unrelated vertices."""
+    # Blender stores only the individually picked suffix after box/lasso selection.
+    # Preserve that suffix, including the last active element, for explicit replay.
+    picked = set(history)
+    order = [i for i in sorted(indices) if i not in picked] + list(history)
+    header = [2, obj.name, topology, domain, order, [list(row) for row in obj.matrix_world]]
+    digest = hashlib.sha256(json.dumps(header, separators=(",", ":"), allow_nan=False).encode("utf8"))
+    elements = [_indexed(getattr(mesh, DOMAINS[domain]), i, domain) for i in indices]
+    vertices = elements if domain == "VERT" else {v for element in elements for v in element.verts}
+    for v in sorted(vertices, key=lambda x: x.index):
+        if not all(math.isfinite(x) for x in v.co):
+            raise ValueError("Non-finite coordinate in selected region")
+        digest.update(struct.pack("<I3f", v.index, *v.co))
+    return digest.hexdigest()
+
+
+def _check_region(request, current):
+    if "region_sha256" not in request:
+        return  # Existing topology-only selectors remain valid for initial discovery.
+    expected = request["region_sha256"]
+    if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
+        raise ValueError("region_sha256 must be a lower-case SHA-256 hex digest")
+    if expected != current:
+        raise ValueError(
+            "Stale region_sha256: selected members, coordinates or object transform changed. "
+            "Check the frame and view layer, even for a LOCAL box. Preview again."
+        )
+
+
+def _slide_rails(mesh, indices, region):
+    """Bind the immediate tracks on both sides of the selected edges.
+
+    The direction of a Blender edge slide is only known after the native
+    operator resolves its rails. Do not freeze distant points on the mesh.
+    """
+    selected = {v for i in indices for v in mesh.edges[i].verts}
+    neighbours = {edge.other_vert(v) for v in selected for edge in v.link_edges} - selected
+    digest = hashlib.sha256(b"hsw.edge-slide.v1\x00" + region.encode("ascii"))
+    for v in sorted(neighbours, key=lambda v: v.index):
+        if not all(math.isfinite(x) for x in v.co):
+            raise ValueError("Non-finite coordinate on an edge slide rail")
+        digest.update(struct.pack("<I3f", v.index, *v.co))
+    return digest.hexdigest()
+
+
+def _cut_path(mesh, cut, closed):
+    """Walk the actual cut edges, oriented through the seed face, not by mesh index."""
+    stations = cut["stations"]
+    ids = cut["cut_edges"]
+    vertices = [s["cut_vertex"] for s in stations]
+    if (not ids or len(ids) != len(cut["cut_edge_vertices"]) or len(vertices) < 2
+            or len(set(vertices)) != len(vertices) or len(vertices) != len(ids) + int(not closed)):
+        raise ValueError("Invalid loop-cut station or edge count")
+    for station in stations:
+        vertex = _visible(_indexed(mesh.verts, station["cut_vertex"], "VERT"))
+        if list(vertex.co) != list(station["position"]):
+            raise ValueError("Stale loop-cut station position")
+
+    links, by_pair = [], {}
+    ends = set()
+    for index, recorded in zip(ids, cut["cut_edge_vertices"]):
+        edge = _visible(_indexed(mesh.edges, index, "EDGE"))
+        pair = tuple(sorted(v.index for v in edge.verts))
+        if pair != tuple(recorded) or pair in by_pair:
+            raise ValueError("Duplicate or mismatched loop-cut edge endpoints")
+        links.append(tuple(edge.verts))
+        by_pair[pair] = index
+        ends.symmetric_difference_update(pair)
+    seed, other = vertices[:2]
+    if len(ends) != (0 if closed else 2) or by_pair.get(tuple(sorted((seed, other)))) != ids[0]:
+        raise ValueError("Invalid loop-cut ends or seed direction")
+    sampling = {"start": seed, "toward": other, "step": 1} if closed else {"start": next(iter(ends)), "step": 1}
+    members = {v for link in links for v in link}
+    path, info = _sample_path(members, links, sampling)
+    if info["closed"] != closed or set(path) != set(vertices):
+        raise ValueError("Loop-cut edges do not form one connected chain")
+    if not closed and path.index(seed) > path.index(other):
+        path.reverse()
+    neighbours = path[1:] + (path[:1] if closed else [])
+    return path, [by_pair[tuple(sorted(pair))] for pair in zip(path, neighbours)]
+
+
+def _check_split_rails(mesh, cuts, count):
+    """Each original station must now run through all its cuts, in order."""
+    rows = [cut["stations"] for cut in cuts]
+    if any(len(row) != count for row in rows):
+        raise ValueError("Inconsistent loop-cut station count")
+    seen = set()
+    for column in zip(*rows):
+        source = column[0]["source_vertices"]
+        if any(station["source_vertices"] != source for station in column):
+            raise ValueError("Loop-cut station changed between cuts")
+        start, end = source
+        path = [start, *(station["cut_vertex"] for station in column), end]
+        if len(set(path)) != len(path) or seen.intersection(path[1:-1]):
+            raise ValueError("Repeated loop-cut station vertex")
+        seen.update(path[1:-1])
+        verts = [_visible(_indexed(mesh.verts, i, "VERT")) for i in path]
+        for a, b in zip(verts, verts[1:]):
+            edge = mesh.edges.get((a, b))
+            if edge is None or edge.hide:
+                raise ValueError("Cut vertices do not follow the recorded source rail")
+
+
+def ordered_cut_chains(obj, receipt):
+    """Sign both pick directions of each final cut in one read of the reopened mesh."""
+    output = receipt["output_selector"]
+    if _selector_domain(output) != ("indices", "EDGE"):
+        raise ValueError("Loop-cut output must be an indexed edge selection")
+    cuts = receipt["cut_positions"]
+    ids = [i for cut in cuts for i in cut["cut_edges"]]
+    stations = [{"source_vertices": s["source_vertices"], "cut_vertex": s["cut_vertex"]}
+                for cut in cuts for s in cut["stations"]]
+    if (not cuts or len(cuts) != receipt["cuts"] or len(ids) != len(set(ids))
+            or stations != receipt["stations"] or type(receipt["closed"]) is not bool
+            or ids != receipt["cut_edges"] or ids != output["indices"]
+            or [p for cut in cuts for p in cut["cut_edge_vertices"]] != receipt["cut_edge_vertices"]):
+        raise ValueError("Inconsistent loop-cut membership")
+    if obj.mode == "OBJECT":
+        bpy.context.view_layer.update()
+    with _mesh_access(obj) as (mesh, _):
+        topology = _topology(mesh)
+        _check_fingerprint(output["topology_sha256"], topology)
+        _check_split_rails(mesh, cuts, len(receipt["source_edges"]))
+
+        def signed(order):
+            region = _region_digest(obj, mesh, "EDGE", order, topology, order)
+            return {"kind": "indices", "domain": "EDGE", "indices": order, "topology_sha256": topology,
+                    "region_sha256": region, "slide_rails_sha256": _slide_rails(mesh, order, region)}
+
+        chains = []
+        for index, cut in enumerate(cuts, 1):
+            if cut["index"] != index or len(cut["cut_edges"]) != len(receipt["source_faces"]):
+                raise ValueError("Inconsistent loop-cut grouping")
+            vertices, order = _cut_path(mesh, cut, receipt["closed"])
+            chains.append({"index": index, "ordered_vertices": vertices,
+                           "commit_selector": signed(order), "reverse_commit_selector": signed(order[::-1])})
+        return chains
+
+
+def operation_selector(tool, request):
+    """Only edge slide consumes rail locks. Keep other tools' region scope."""
+    if not isinstance(request, dict):
+        return request
+    if tool == "native.edge_slide":
+        if "region_sha256" in request and "slide_rails_sha256" not in request:
+            raise ValueError("Stale edge slide preview without rail positions. Preview again.")
+    elif "slide_rails_sha256" in request:
+        _selector_domain(request)
+        return {k: v for k, v in request.items() if k != "slide_rails_sha256"}
+    return request
+
+
+def _check_slide_rails(selector, current):
+    if "slide_rails_sha256" not in selector:
+        return
+    stamp = selector["slide_rails_sha256"]
+    if not isinstance(stamp, str) or not re.fullmatch("[0-9a-f]{64}", stamp):
+        raise ValueError("slide_rails_sha256 must be a lower-case SHA-256 hex digest")
+    if stamp != current:
+        raise ValueError("Stale slide_rails_sha256: adjacent track changed. Preview the edge slide again.")
 
 
 def resolve(obj, selector):
     """Return a JSON-serializable domain and stable indices; never change selection."""
     kind, domain = _selector_domain(selector)
+    if obj is not None and obj.mode == "OBJECT":
+        bpy.context.view_layer.update()
     with _mesh_access(obj) as (mesh, _):
         fingerprint = _topology(mesh)
         if "topology_sha256" in selector:
@@ -348,17 +526,43 @@ def resolve(obj, selector):
             order = indices
         if order != result["indices"]:
             result["selection_history"] = order
+        result["region_sha256"] = _region_digest(obj, mesh, domain, result["indices"], fingerprint, order)
+        _check_region(selector, result["region_sha256"])
+        if domain == "EDGE":
+            result["slide_rails_sha256"] = _slide_rails(mesh, result["indices"], result["region_sha256"])
+            _check_slide_rails(selector, result["slide_rails_sha256"])
         return result
 
 
+def require_displayed_selection(obj, resolved):
+    """Check the actual panel selection before any operation can restore a cached pick."""
+    domain = resolved["domain"]
+    actual = resolve(obj, {"kind": "current", "domain": domain})
+    if actual["indices"] != resolved["indices"]:
+        raise ValueError("手调后的选区与预览不一致，请重新预览当前选区。")
+    if obj.mode == "EDIT":
+        if tuple(bpy.context.tool_settings.mesh_select_mode) != tuple(SELECT_MODES[domain]):
+            raise ValueError("点、边或面选择模式已改变，请重新预览。")
+        if actual.get("selection_history", actual["indices"]) != resolved.get("selection_history", resolved["indices"]):
+            raise ValueError("选择顺序或活动元素已改变，请重新预览。")
+
+
 def apply(obj, resolved):
-    """Apply a previously resolved selection only if its original topology still matches."""
+    """Validate a previously resolved region before changing any selection flags."""
     if (not isinstance(resolved, dict) or not isinstance(resolved.get("domain"), str)
             or resolved["domain"] not in DOMAINS or not isinstance(resolved.get("indices"), (list, tuple))):
         raise ValueError("Resolved selection requires a valid domain and indices")
+    edit_scope.require_owner(obj)
     domain = resolved["domain"]
     with _mesh_access(obj) as (mesh, in_edit):
         _check_fingerprint(resolved.get("topology_sha256"), _topology(mesh))
+        if "region_sha256" in resolved:
+            _check_region(resolved, _region_digest(obj, mesh, domain, resolved["indices"], resolved["topology_sha256"],
+                                                   resolved.get("selection_history", resolved["indices"])))
+        if "slide_rails_sha256" in resolved:
+            if domain != "EDGE" or "region_sha256" not in resolved:
+                raise ValueError("A slide rail lock needs a signed EDGE selection")
+            _check_slide_rails(resolved, _slide_rails(mesh, resolved["indices"], resolved["region_sha256"]))
         if obj.data.users - int(obj.data.use_fake_user) > 1:
             raise ValueError("A shared mesh would affect the selection of other objects")
         targets = [_visible(_indexed(getattr(mesh, DOMAINS[domain]), index, domain)) for index in resolved["indices"]]

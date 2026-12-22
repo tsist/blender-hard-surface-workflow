@@ -273,6 +273,8 @@ def _signature(obj, recipe):
 
 
 def _stored_update(obj, tool, recipe, signature, points, collection):
+    from .edit_scope import require_owner
+    require_owner(obj)
     try:
         previous = json.loads(obj.get(RECIPE_PROPERTY, ""))
     except (TypeError, ValueError) as error:

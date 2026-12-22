@@ -23,6 +23,10 @@ from mathutils import Matrix, Vector
 from mathutils.geometry import intersect_line_line_2d
 
 from . import precision_edit
+if "." in __package__:
+    from .. import edit_scope
+else:
+    import edit_scope
 
 
 _EPS = 1e-12
@@ -303,6 +307,7 @@ def _mesh_context(spec):
         raise ValueError("Tool requires exactly one mesh in Edit Mode")
     if obj.data.users - int(obj.data.use_fake_user) > 1:
         raise ValueError("Tool refuses a mesh datablock shared by multiple objects")
+    edit_scope.require_owner(obj)
     modes = tuple(bool(value) for value in context.tool_settings.mesh_select_mode)
     if sum(modes) != 1:
         raise ValueError("Select one selection domain (VERT, EDGE or FACE) before running")
@@ -654,6 +659,27 @@ def _lower_recess_vertices(vertices, normal, depth, measurements):
         measurements.append(actual)
 
 
+def _extrude_patch(bm, faces):
+    """Leave an open base for push/pull and recess. Keep unrelated guide geometry."""
+    faces = list(faces)
+    edges = list(dict.fromkeys(edge for face in faces for edge in face.edges))
+    verts = list(dict.fromkeys(vert for face in faces for vert in face.verts))
+    # Blender needs the region edges to consume the old interior when the patch
+    # has neighbours. A whole detached sheet intentionally keeps its old cap
+    # in Blender; these two tools still promise an open bottom in that case.
+    extrusion = bmesh.ops.extrude_face_region(bm, geom=faces + edges, use_keep_orig=False)
+    for face in faces:
+        if face.is_valid:
+            bm.faces.remove(face)
+    for edge in edges:
+        if edge.is_valid and edge.is_wire:
+            bm.edges.remove(edge)
+    for vert in verts:
+        if vert.is_valid and not vert.link_edges:
+            bm.verts.remove(vert)
+    return extrusion
+
+
 def _form_recess(bm, domain, indices, settings, context):
     faces = _elements(bm, domain, indices)
     if not faces:
@@ -705,7 +731,7 @@ def _form_recess(bm, domain, indices, settings, context):
         bm.normal_update()
         normal = _area_normal(faces)
         if settings["mode"] == "RECESS":
-            extrusion = bmesh.ops.extrude_face_region(bm, geom=list(faces), use_keep_orig=False)
+            extrusion = _extrude_patch(bm, faces)
             new_vertices = [element for element in extrusion["geom"]
                             if isinstance(element, bmesh.types.BMVert)]
             if not new_vertices:
@@ -713,9 +739,6 @@ def _form_recess(bm, domain, indices, settings, context):
             cap_faces.extend(element for element in extrusion["geom"]
                              if isinstance(element, bmesh.types.BMFace))
             _lower_recess_vertices(new_vertices, normal, settings["depth"], depths)
-            for face in faces:
-                if face.is_valid:
-                    bm.faces.remove(face)
         else:
             inner_vertices = {vertex for face in faces for vertex in face.verts}
             _lower_recess_vertices(inner_vertices, normal, settings["depth"], depths)
@@ -770,7 +793,7 @@ def _form_push_pull(bm, domain, indices, settings, context):
                 bm.faces.remove(face)
     else:
         normal = _area_normal(faces)
-        extrusion = bmesh.ops.extrude_face_region(bm, geom=list(faces), use_keep_orig=False)
+        extrusion = _extrude_patch(bm, faces)
         new_vertices = [element for element in extrusion["geom"]
                         if isinstance(element, bmesh.types.BMVert)]
         if not new_vertices:
@@ -779,9 +802,6 @@ def _form_push_pull(bm, domain, indices, settings, context):
                          if isinstance(element, bmesh.types.BMFace))
         for vertex in new_vertices:
             vertex.co = vertex.co + normal * distance
-        for face in faces:
-            if face.is_valid:
-                bm.faces.remove(face)
     bm.normal_update()
     new_verts, new_edges, new_faces = _new_elements(bm, before_sets)
     selected = [face for face in cap_faces if face.is_valid]

@@ -369,6 +369,9 @@ def _validate_resolved(resolved):
     }
     if "selection_history" in resolved:
         result["selection_history"] = list(resolved["selection_history"])
+    for key in ("region_sha256", "slide_rails_sha256"):
+        if key in resolved:
+            result[key] = resolved[key]
     if "sampling" in resolved:
         result["sampling"] = resolved["sampling"]
     return result
@@ -436,28 +439,38 @@ def _locked_selection(context, core, obj, settings):
     if had_preview and cached is None:
         state.invalidate_preview(settings, None, require_preview=True)
         raise ValueError("选区预览缓存无效，已取消执行；请重新预览选区。")
+    # Reject drift before entering Edit Mode or refreshing the selected region.
+    if cached is not None and "region_sha256" in cached and (
+            not cached.get("execution_sha256")
+            or cached["execution_sha256"] != state.execution_sha256(settings)):
+        state.invalidate_preview(settings, None, require_preview=True)
+        raise ValueError("预览未绑定当前工具、参数或执行设置，请重新预览。")
+    _store_object_context(settings, context, obj)
+    _ensure_edit_target(context, obj)
     if cached is not None:
         if not _preview_identity_matches(settings, obj):
             state.invalidate_preview(settings, None, require_preview=True)
             raise ValueError(
                 "面板预览绑定的目标对象/网格已变化，已取消执行；请重新预览选区。"
             )
-        explicit = state.explicit_selector(cached)
         try:
+            explicit = core.selection.operation_selector(settings.tool, state.explicit_selector(cached))
             source = json.loads(settings.preview_source or "{}")
             if not isinstance(source, dict):
                 raise ValueError("选区来源缓存损坏")
-            recheck_source = source.get("kind") == "box" or "sampling" in source
+            if "region_sha256" not in cached:
+                raise ValueError("旧预览没有记录点位，请在当前工程重新预览。")
+            recheck_source = source.get("kind") in {"box", "vertex_group", "current"} or "sampling" in source
             _validate_resolved(core.preview(obj, explicit))
+            core.selection.require_displayed_selection(obj, cached)
             if recheck_source:
                 fresh = _validate_resolved(core.preview(obj, source))
-                if state.explicit_selector(fresh) != explicit:
-                    raise ValueError("坐标范围或路径取样的结果已变化")
+                if core.selection.operation_selector(settings.tool, state.explicit_selector(fresh)) != explicit:
+                    raise ValueError("实际选区、顶点组、坐标范围或路径取样已变化")
         except Exception as exc:
             state.invalidate_preview(settings, None, require_preview=True)
             raise ValueError(
-                "选区预览已过期（拓扑可能已改变），已取消执行；"
-                "请重新预览选区后再执行。原因：{}".format(exc)
+                "选区预览已过期。请核对网格、手调点位和物体位置后重新预览。{}".format(exc)
             ) from exc
         try:
             applied = _validate_resolved(core.select_region(obj, explicit))
@@ -776,6 +789,7 @@ class HSW_OT_preview_selection(bpy.types.Operator):
             target = _target_object(context, settings)
             if self.source and target != context.active_object:
                 raise ValueError("快捷选取要求活动网格与面板目标一致。")
+            core.edit_scope.require_owner(target)
             _store_object_context(settings, context, target)
             _ensure_edit_target(context, target)
             selector = _build_selector(context, settings, target, self.source)
@@ -889,6 +903,7 @@ class HSW_OT_execute(bpy.types.Operator):
         try:
             core = _core()
             target = _target_object(context, settings)
+            core.edit_scope.require_owner(target)
             if target.data.users - int(target.data.use_fake_user) > 1:
                 raise ValueError(
                     "目标网格数据被多个对象共享；请先设为单用户，避免影响其他对象。"
@@ -903,9 +918,6 @@ class HSW_OT_execute(bpy.types.Operator):
                 raise ValueError(
                     "面板预览绑定的目标对象/网格已变化，已取消执行；请重新预览选区。"
                 )
-            _store_object_context(settings, context, target)
-            _ensure_edit_target(context, target)
-
             explicit, resolved = _locked_selection(context, core, target, settings)
             if not _preview_identity_matches(settings, target):
                 state.invalidate_preview(settings, None, require_preview=True)
@@ -983,7 +995,19 @@ class HSW_OT_execute(bpy.types.Operator):
                 message += " 拓扑已改变，请重新预览选区。"
             else:
                 try:
-                    core.select_region(target, explicit)
+                    # Selection tools produce a new region. Restoring the old seed
+                    # here would discard the loop selected by the mesh operator.
+                    if desc.get("effect") == "selection":
+                        source = {"kind": "current", "domain": resolved["domain"]}
+                        final = core.preview(target, source)
+                        message = "{} 执行完成，选区为 {}。".format(label, _selection_phrase(final))
+                    else:
+                        # We just changed the coordinates ourselves. Bind the next
+                        # preview to the committed result, not the pre-edit digest.
+                        source = {k:v for k,v in explicit.items()
+                                  if k not in ("region_sha256", "slide_rails_sha256")}
+                        final = core.select_region(target, source)
+                    _store_preview_for_object(settings, final, source, target)
                     if target.mode != "EDIT":
                         _ensure_edit_target(context, target)
                 except Exception as exc:

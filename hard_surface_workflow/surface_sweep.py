@@ -6,6 +6,7 @@ import math
 import bpy
 from mathutils import Vector
 
+from . import edit_scope
 from .shell_tools import _destination
 from .surface_sweep_geometry import MM, profile_section, solve
 
@@ -36,7 +37,8 @@ def catalog():
                        "max_jump_mm": "Maximum separation between adjacent projected samples.",
                        "max_normal_angle_deg": "Maximum normal angle from the installation normal or previous hit.",
                        "profile": "RECTANGLE uses width_mm, height_mm. PIPE uses outer_diameter_mm, wall_mm, "
-                                  "and optional even sides.",
+                                  "and optional sides (integer multiple of 4 from 16 to 64 inclusive, default 32). "
+                                  "Require outer_diameter_mm * (1 - cos(pi / sides)) <= dimensional_tolerance_mm.",
                        "gap_mm": "Nominal bottom/outer-wall offset along the local outward axis.",
                        "min_clearance_mm": "Minimum acceptable distance to the evaluated shell.",
                        "dimensional_tolerance_mm": "Maximum absolute dimensional error in a section.",
@@ -174,7 +176,7 @@ def _mesh_hash(data):
     faces = [tuple(face.vertices) for face in data.polygons]
     face_settings = [(face.material_index, face.use_smooth) for face in data.polygons]
     attributes = [(attr.name, attr.domain, attr.data_type) for attr in data.attributes
-                  if not attr.name.startswith(".select_")]
+                  if attr.name not in {".select_vert", ".select_edge", ".select_poly"}]
     content = [positions, edges, faces, face_settings, attributes]
     if data.uv_layers:
         content.append([(layer.name, [tuple(corner.vector) for corner in layer.uv]) for layer in data.uv_layers])
@@ -205,11 +207,18 @@ def find_output(obj):
 
 def _controls(output, record):
     station_map = {}
+    locks = {station["name"]: station["locked"] for station in record["recipe"]["stations"]}
+    if locks.keys() != record["controls"].keys():
+        raise ValueError("The saved station control list is stale")
     for name, item in record["controls"].items():
         control = bpy.context.scene.objects.get(item)
         if (control is None or find_output(control) != output or control.get(STATION_KEY) != name
                 or control.parent or control.constraints or control.animation_data or not control.is_editable):
             raise ValueError(f"{name}: the saved station control identity or transform ownership is stale")
+        if any(control.delta_location) or not all(map(math.isfinite, control.location)):
+            raise ValueError(f"{name}: station controls need a finite location and zero delta location")
+        if tuple(control.lock_location) != (locks[name],) * 3:
+            raise ValueError(f"{name}: station location locks differ from the saved recipe")
         station_map[name] = control
     return station_map
 
@@ -229,15 +238,34 @@ def params_from_controls(output):
     return target, params
 
 
-def restore_controls(output):
+def _control_restores(output):
+    """Preflight the entire draft before cancel or temporary save staging."""
     record = _record(output)
     controls = _controls(output, record)
+    changes = []
     for station in record["recipe"]["stations"]:
-        controls[station["name"]].location = Vector(station["position_mm"]) * MM
+        control = controls[station["name"]]
+        committed = Vector(station["position_mm"]) * MM
+        if control.location != committed:
+            edit_scope.require_owner(control)
+            changes.append((control, committed))
+    return changes
+
+
+def restore_controls(output):
+    for control, committed in _control_restores(output):
+        control.location = committed
 
 
 def _identity(output):
-    return all(abs(output.matrix_world[i][j] - float(i == j)) <= 1e-7 for i in range(4) for j in range(4))
+    # A disabled output can retain its last evaluated world transform.
+    return all(abs(matrix[i][j] - float(i == j)) <= 1e-7
+               for matrix in (output.matrix_basis, output.matrix_world) for i in range(4) for j in range(4))
+
+
+def _profile_corner(edge, profile_count):
+    first, last = edge.vertices
+    return first % profile_count == last % profile_count
 
 
 def _check_output(output, values, target, recipe):
@@ -252,10 +280,19 @@ def _check_output(output, values, target, recipe):
     if (output.type != "MESH" or output.mode != "OBJECT" or output.data.users != 1
             or not output.is_editable or not output.data.is_editable or not _identity(output)
             or output.parent or output.constraints or output.modifiers or output.data.shape_keys
-            or output.animation_data or output.vertex_groups):
+            or output.animation_data or output.vertex_groups or any(output.delta_location)):
         raise ValueError("The managed output needs independent, untransformed mesh data without external edits")
-    if record["mesh_sha256"] != _mesh_hash(output.data):
+    # A rebuild replaces the Mesh ID. Check data that the schema-1 geometry
+    # digest cannot represent without invalidating existing signed recipes.
+    data = output.data
+    if data.animation_data is not None or data.keys() or data.has_custom_normals:
+        raise ValueError("Rebuilding would discard mesh animation, custom properties or custom normals")
+    if record["mesh_sha256"] != _mesh_hash(data):
         raise ValueError("The managed sweep mesh was edited outside its recipe")
+    geometry = record["geometry"]
+    if any(edge.use_edge_sharp != (not geometry["has_inner_wall"] and
+                                   _profile_corner(edge, geometry["profile_count"])) for edge in data.edges):
+        raise ValueError("The managed sweep sharp edges were edited outside its recipe")
     if output.name not in bpy.context.view_layer.objects:
         raise ValueError("The sweep output is absent in the current View Layer")
     if recipe.get("collection") != record["recipe"].get("collection"):
@@ -329,12 +366,16 @@ def _prepared(target, values):
         raise ValueError("The output and target must be different objects")
     record, interval = _check_output(output, values, target, recipe)
     controls = _controls(output, record) if record else {}
+    draft = {}
     if record:
-        for station in recipe["stations"]:
-            actual = controls[station["name"]].location / MM
-            saved = next(row for row in record["recipe"]["stations"] if row["name"] == station["name"])
-            if min((actual - Vector(row["position_mm"])).length for row in (saved, station)) > COORD_EPS_MM:
-                raise ValueError(f"{station['name']}: a pending scene control edit conflicts with this recipe")
+        for saved, station in zip(record["recipe"]["stations"], recipe["stations"], strict=True):
+            name = station["name"]
+            actual = controls[name].location / MM
+            if (actual - Vector(saved["position_mm"])).length <= COORD_EPS_MM:
+                continue
+            if (actual - Vector(station["position_mm"])).length > COORD_EPS_MM:
+                raise ValueError(f"{name}: a pending scene control edit conflicts with this recipe")
+            draft[name] = tuple(actual)
     result = solve(target, recipe)
     if record and record["target_sha256"] != result["target_sha256"]:
         raise ValueError("The evaluated projection target changed since the last accepted sweep")
@@ -347,9 +388,14 @@ def _prepared(target, values):
     report["status"] = "PREVIEW"
     if record:
         report["signature"] = record["signature"]
-    preview_signature = _hash([recipe, result["target_sha256"], report.get("signature")])
+    # A withdrawn hand edit must invalidate its preview. Keep the original
+    # signature for recipe-only requests, including saved-file handoffs.
+    inputs = [recipe, result["target_sha256"], report.get("signature")]
+    if draft:
+        inputs.append(draft)
+    preview_signature = _hash(inputs)
     if values.get("expected_preview_signature", preview_signature) != preview_signature:
-        raise ValueError("The recipe or target changed after preview. Preview again before committing")
+        raise ValueError("The recipe, controls or target changed after preview. Preview again before committing")
     report["preview_signature"] = preview_signature
     return result, recipe, output, record, controls
 
@@ -369,8 +415,7 @@ def _shade_walls(mesh, report):
     if not pipe:
         # Each longitudinal strip is smooth along the path, with hard profile corners.
         for edge in mesh.edges:
-            first, last = edge.vertices
-            edge.use_edge_sharp = first % profile_count == last % profile_count
+            edge.use_edge_sharp = _profile_corner(edge, profile_count)
 
 
 def _distance_coordinates(points, closed):
@@ -433,6 +478,10 @@ def execute(target, tool, params):
     if record and recipe == record["recipe"]:
         report["status"] = "UNCHANGED"
         return report
+    if output is not None:
+        edit_scope.require_owner(output)
+        for control in controls.values():
+            edit_scope.require_owner(control)
     destination = _destination(target, recipe.get("collection")) if output is None else None
     mesh = bpy.data.meshes.new(recipe["name"] + " Sweep")
     created = []
@@ -470,7 +519,9 @@ def execute(target, tool, params):
             for material in old_mesh.materials:
                 mesh.materials.append(material)
             output.data = mesh
-        for station in recipe["stations"]:
+        for index, station in enumerate(recipe["stations"]):
+            if record and station["position_mm"] == record["recipe"]["stations"][index]["position_mm"]:
+                continue
             controls[station["name"]].location = Vector(station["position_mm"]) * MM
         new = {"schema": SCHEMA, "target": target.name, "target_sha256": result["target_sha256"],
                "recipe": recipe, "mesh_sha256": _mesh_hash(mesh),
@@ -480,6 +531,13 @@ def execute(target, tool, params):
                "path_mm": [row["position_mm"] for row in report["stations"]]}
         new["signature"] = _hash(new)
         output[RECIPE_KEY] = json.dumps(new, ensure_ascii=False, separators=(",", ":"))
+        # Validate the linked result while the original mesh and controls
+        # are still available for rollback.
+        if (bpy.context.scene.objects.get(recipe["name"]) != output or output.data != mesh
+                or not mesh.polygons or len(mesh.polygons) != len(result["faces"])
+                or len(mesh.vertices) != len(result["vertices"])
+                or _record(output)["signature"] != new["signature"] or _controls(output, new) != controls):
+            raise ValueError("The committed sweep mesh or its station controls could not be verified")
     except Exception:
         if old_mesh is not None:
             output.data = old_mesh

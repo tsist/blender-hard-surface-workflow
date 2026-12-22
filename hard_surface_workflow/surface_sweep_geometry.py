@@ -3,25 +3,21 @@ import hashlib
 import math
 import struct
 
-import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
-from .geometry_audit import _surface_crossings
+from .geometry_audit import _evaluated_mesh, _surface_crossings
 
 MM = 0.001
 EPS = 1e-5
 
 
 def target_geometry(target, direction, outward, min_cos):
-    graph = bpy.context.evaluated_depsgraph_get()
-    evaluated = target.evaluated_get(graph)
-    mesh = evaluated.to_mesh()
-    try:
+    with _evaluated_mesh(target) as (evaluated, mesh):
         if not mesh.polygons or len(mesh.polygons) > 160000:
             raise ValueError("The evaluated target must have 1–160000 faces")
-        matrix = evaluated.matrix_world
+        matrix = evaluated.matrix_world.copy()
         determinant = matrix.to_3x3().determinant()
         if not math.isfinite(determinant) or determinant <= 1e-12:
             raise ValueError("Target needs a finite, positive world transform")
@@ -31,8 +27,6 @@ def target_geometry(target, direction, outward, min_cos):
         triangles = [tuple(triangle.vertices) for triangle in mesh.loop_triangles]
         normal_matrix = matrix.to_3x3().inverted().transposed()
         normals = [(normal_matrix @ face.normal).normalized() for face in mesh.polygons]
-    finally:
-        evaluated.to_mesh_clear()
     digest = hashlib.sha256()
     digest.update(np.asarray(vertices, dtype="<f4").tobytes())
     for face in faces:

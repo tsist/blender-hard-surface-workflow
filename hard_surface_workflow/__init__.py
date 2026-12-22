@@ -4,7 +4,7 @@ SUPPORTED_BLENDER = (5, 3, 0)
 
 bl_info = {
     "name": "硬表面工作台", "author": "Blender AI",
-    "version": (0, 3, 8), "blender": SUPPORTED_BLENDER,
+    "version": (0, 3, 13), "blender": SUPPORTED_BLENDER,
     "location": "三维视口 > 侧栏 > H·硬面", "category": "Mesh",
 }
 _registered = []

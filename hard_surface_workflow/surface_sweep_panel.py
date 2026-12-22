@@ -9,7 +9,7 @@ from bpy.app.handlers import persistent
 from bpy.props import StringProperty
 from mathutils import Vector
 
-from . import surface_sweep
+from . import edit_scope, surface_sweep
 
 _TEXT = "hsw_surface_sweep_text"
 _DEBOUNCE = 0.18
@@ -184,9 +184,15 @@ class HSW_OT_surface_sweep_commit(bpy.types.Operator):
             if (state is None or state.scope != scope or state.state != "PREVIEW"
                     or state.target_ids != _target_ids(target) or state.recipe_key != _key(params)):
                 raise ValueError("当前输入尚未通过预览。请先预览，再提交。")
-            if "preview_signature" in state.report:
-                params = {**params, "expected_preview_signature": state.report["preview_signature"]}
-            report = surface_sweep.execute(target, surface_sweep.TOOL, params)
+            # A copied inspection request can still carry preview=true. Bind
+            # the original text above, then let the explicit button commit it.
+            commit = {**params, "preview": False, "expected_preview_signature": state.report["preview_signature"]}
+            report = surface_sweep.execute(target, surface_sweep.TOOL, commit)
+            output = context.scene.objects.get(params["name"])
+            if (report.get("status") not in {"CREATED", "UPDATED", "UNCHANGED"}
+                    or report.get("output") != params["name"] or output is None or output.type != "MESH"
+                    or not output.data.polygons or surface_sweep._record(output)["signature"] != report.get("signature")):
+                raise ValueError("未获得已提交的扫掠对象，请重新预览并核对配方。")
         except _ERRORS as error:
             _error(context, scope, error)
             self.report({"ERROR"}, str(error))
@@ -358,7 +364,8 @@ def _has_draft_motion(output, transforms):
     try:
         recipe = surface_sweep._record(output)["recipe"]
         positions = {item["name"]: Vector(item["position_mm"]) for item in recipe["stations"]}
-        return any((item.location / surface_sweep.MM - positions[item[surface_sweep.STATION_KEY]]).length
+        return any(any(item.delta_location) or
+                   (item.location / surface_sweep.MM - positions[item[surface_sweep.STATION_KEY]]).length
                    > surface_sweep.COORD_EPS_MM for item in controls)
     except _ERRORS:
         return True
@@ -406,11 +413,13 @@ def _notice_updates(scene, depsgraph):
 
 @persistent
 def _resume_after_save(*_):
-    for control, location in _suspended.values():
+    for scene, control, location in _suspended.values():
         try:
-            control.location = location
-        except ReferenceError:
-            continue
+            with bpy.context.temp_override(scene=scene):
+                edit_scope.require_owner(control)
+                control.location = location
+        except _ERRORS as error:
+            print(f"Hard Surface Workflow: could not restore sweep draft: {error}")
     _suspended.clear()
 
 
@@ -426,15 +435,8 @@ def _stage_committed_for_save(*_):
     for key, (scene, output) in list(_draft_outputs.items()):
         try:
             with bpy.context.temp_override(scene=scene):
-                # Use the same signed record and exact control ownership as the core.
-                record = surface_sweep._record(output)
-                controls = surface_sweep._controls(output, record)
-                for station in record["recipe"]["stations"]:
-                    control = controls[station["name"]]
-                    committed = Vector(station["position_mm"]) * surface_sweep.MM
-                    if control.location == committed:
-                        continue
-                    _suspended[control.as_pointer()] = (control, control.location.copy())
+                for control, committed in surface_sweep._control_restores(output):
+                    _suspended[control.as_pointer()] = (scene, control, control.location.copy())
                     control.location = committed
         except _ERRORS as error:
             _draft_outputs.pop(key, None)

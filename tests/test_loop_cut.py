@@ -223,7 +223,7 @@ def check_release(package, directory):
                     "--python-exit-code", "1", "--python", str(Path(__file__).resolve()),
                     "--", str(package), "--cold", str(fixture), str(receipt)],
                    check=True, timeout=60)
-    print("HSW_0.3.8_LOOP_CUT_REGRESSION=PASS")
+    print("HSW_LOOP_CUT_REGRESSION=PASS")
 
 
 if __name__ == "__main__":

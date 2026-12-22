@@ -7,7 +7,6 @@ import math
 
 import bmesh
 import bpy
-from mathutils import Vector
 
 from . import face_flow_spec as spec
 
@@ -149,14 +148,17 @@ def mesh_snapshot(context, obj, layer):
             data = _read_mesh(mesh)
         finally:
             evaluated.to_mesh_clear()
-    elif obj.mode == "EDIT":
+    elif obj.data.is_editmode:
         data = _read_edit(obj.data)
     else:
         data = _read_mesh(obj.data)
 
     points, edges, faces, face_edges, hidden = data
     edge_faces, vert_edges, vert_faces = _adjacency(len(points), edges, faces, face_edges)
-    world = tuple(tuple(matrix @ Vector(point)) for point in points)
+    # mathutils rounds the translated result to float32, collapsing fine
+    # spacing far from the origin. Keep the transform in Python doubles.
+    rows = tuple(tuple(row) for row in matrix)[:3]
+    world = tuple(tuple(a * x + b * y + c * z + d for a, b, c, d in rows) for x, y, z in points)
     scale = float(context.scene.unit_settings.scale_length)
     if not all(math.isfinite(value) for point in world for value in point):
         raise ValueError("The requested mesh has non-finite world coordinates")
@@ -183,7 +185,7 @@ def mesh_snapshot(context, obj, layer):
         "counts": {"vertices": len(points), "edges": len(edges), "faces": len(faces)},
         "hidden": dict(zip(("vertices", "edges", "faces"), map(len, hidden))),
         "mode": context.mode,
-        "mesh_origin": "depsgraph_viewport" if layer == "EVALUATED" else ("live_edit_bmesh" if obj.mode == "EDIT" else "mesh_datablock"),
+        "mesh_origin": "depsgraph_viewport" if layer == "EVALUATED" else ("live_edit_bmesh" if obj.data.is_editmode else "mesh_datablock"),
         "modifier_stack": _modifier_stack(obj),
         "file": bpy.data.filepath or None,
         "file_dirty": bool(bpy.data.is_dirty),
@@ -214,7 +216,13 @@ def inspect_face_flow(context, obj, request):
         "read_only": True,
         "identity": snapshot.identity,
         "reference": settings.get("reference"),
-        "verification_scope": "Path evidence and scan candidates for manual reference comparison.",
+        "verification_scope": (
+            "Path evidence and scan candidates for manual reference comparison. "
+            "Use identity.mesh_sha256 to recheck this face-flow snapshot. "
+            "identity.topology_sha256 includes face-edge indices for this representation. "
+            "For cage edits, preview --flow-selection in the intended context and use "
+            "flow_selection.commit_selector. The two topology fingerprints have different formats."
+        ),
     }
     if "trace" in settings:
         from .face_flow_trace import trace
@@ -231,4 +239,8 @@ def inspect_face_flow(context, obj, request):
         from .face_flow_scan import scan
 
         report["scan"] = scan(snapshot, settings["scan"])
+        report["verification_scope"] += (
+            " Scan status describes coverage only. See scan.coverage.checks for measured samples, "
+            "skipped checks and limits. No samples or no candidates do not establish acceptance."
+        )
     return report

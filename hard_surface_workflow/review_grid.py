@@ -19,12 +19,13 @@ DEFAULT_VIEWS = {
     "2x2": ("TOP", "LEFT", "REAR", "FRONT_3Q"),
     "3x3": ("TOP", "LEFT", "REAR", "RIGHT", "BOTTOM", "FRONT", "FRONT_3Q", "REAR_3Q", "WIREFRAME"),
 }
+# Direction from target to camera. Project front is -Y, right is +X.
 DIRECTIONS = {
     "TOP": (0, 0, 1), "BOTTOM": (0, 0, -1),
     "LEFT": (-1, 0, 0), "RIGHT": (1, 0, 0),
-    "FRONT": (0, 1, 0), "REAR": (0, -1, 0),
-    "FRONT_3Q": (-0.85, 1, 0.78), "REAR_3Q": (0.85, -1, 0.78), "TOP_3Q": (0, -0.48, 1),
-    "WIREFRAME": (-0.85, 1, 0.78),
+    "FRONT": (0, -1, 0), "REAR": (0, 1, 0),
+    "FRONT_3Q": (0.85, -1, 0.78), "REAR_3Q": (-0.85, 1, 0.78), "TOP_3Q": (0, -0.48, 1),
+    "WIREFRAME": (0.85, -1, 0.78),
 }
 ALIASES = {"HERO": "FRONT_3Q", "WIRE": "WIREFRAME"}
 LABELS = {"FRONT_3Q": "FRONT THREE-QUARTER", "REAR_3Q": "REAR THREE-QUARTER",
@@ -595,6 +596,7 @@ def produce(scene, params, *, output_path=None, on_tile=None):
         "EVALUATED_WIRE": "actual evaluated mesh edges at evaluated object transforms",
     }
     return {"output": str(path), "layout": layout, "views": tiles, "shading": shading, "display": display_mode,
+            "preset_front_axis": "-Y",
             "image_size": [int(board.shape[1]), int(board.shape[0])],
             "objects": [obj.name for obj in targets], "view_layer": layer.name,
             "bounds": {"minimum": list(minimum), "maximum": list(maximum)},

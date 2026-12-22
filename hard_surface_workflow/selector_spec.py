@@ -33,6 +33,8 @@ def _selector_shape(kind, fields, required=(), alternatives=()):
             "kind": {"const": kind},
             "domain": {"enum": domain_values},
             "topology_sha256": FINGERPRINT,
+            "region_sha256": FINGERPRINT,
+            **({"slide_rails_sha256": FINGERPRINT} if "EDGE" in domain_values else {}),
             **fields,
         },
         "required": ["kind", *required],

@@ -1,11 +1,13 @@
 """World-space strict triangle crossings and local assembly intervals, in millimetres."""
 
+from contextlib import contextmanager
 import math
 
+import bmesh
 import bpy
 import numpy as np
 
-from . import precision_inspect
+from . import corner_audit, precision_inspect
 
 
 MAX_TRIANGLES = 300_000
@@ -15,26 +17,103 @@ BARY_EPS = 1e-6
 DIST_EPS_MM = 1e-5
 
 
-def _positions(obj, layer, scale, limit):
-    target = obj if layer == "SOURCE" else obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
-    mesh = target.data if layer == "SOURCE" else target.to_mesh()
+@contextmanager
+def _evaluated_mesh(obj):
+    target = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    message = f"{obj.name}/EVALUATED: viewport geometry unavailable. Enable the object and its collections."
+    if not target.is_evaluated:
+        raise ValueError(message)
+    # A constraint may require only this object's transform. Even then Blender
+    # can return an evaluated ID whose to_mesh() silently reads the source.
     try:
+        target.evaluated_geometry()
+        mesh = target.to_mesh()
+    except (TypeError, RuntimeError) as error:
+        raise ValueError(message) from error
+    if mesh is None:
+        raise ValueError(message)
+    try:
+        yield target, mesh
+    finally:
+        target.to_mesh_clear()
+
+
+def _area_vectors(vertices, triangles, linear, scale):
+    # Work on edge vectors. Translation can erase millimetre detail far from the origin.
+    a, b, c = vertices[triangles].astype(np.float64, copy=False).transpose(1, 0, 2)
+    transform = linear.T * scale
+    return np.cross((b - a) @ transform, (c - a) @ transform) * 0.5
+
+
+def _area_evidence(triangles, owners, vectors):
+    """Localize tiny regions before a full QA run, without changing crossing tolerances."""
+    # Sum oriented area vectors BEFORE taking the norm. Adding scalar areas would
+    # overestimate a folded polygon and would miss a cancelling pair of triangles.
+    faces = np.stack([np.bincount(owners, weights=col) for col in vectors.T], axis=1)
+
+    def summary(values, limit, witness):
+        areas = np.linalg.norm(values, axis=1)
+        if not np.isfinite(areas).all():
+            raise ValueError("Non-finite world area in geometry audit")
+        i = int(areas.argmin())
+        return {"count": len(areas), "minimum": float(areas[i]), "limit": limit,
+                "at_or_below": int(np.count_nonzero(areas <= limit)), "witness": witness(i)}
+
+    # Render QA compares the face area and twice the triangle area to 1e-10 m².
+    # This double-precision diagnostic reports actual areas, not a QA decision.
+    return {"faces": summary(faces, 1e-4, lambda i: {"face": i}),
+            "triangles": summary(vectors, 5e-5, lambda i: {
+                "face": int(owners[i]), "loop_triangle": i, "vertices": triangles[i].tolist()})}
+
+
+def _positions(obj, layer, scale, limit, normal_options=None):
+    def budget(count):
+        if not 1 <= count <= limit:
+            raise ValueError(f"{obj.name}/{layer}: {count} triangles outside the requested budget 1..{limit}")
+
+    def arrays(mesh):
         mesh.calc_loop_triangles()
         count = len(mesh.loop_triangles)
-        if count > limit or not count:
-            raise ValueError(f"{obj.name}/{layer}: {count} triangles outside the requested budget 1..{limit}")
+        budget(count)
         vertices = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
         triangles = np.empty(count * 3, dtype=np.int32)
         mesh.vertices.foreach_get("co", vertices)
         mesh.loop_triangles.foreach_get("vertices", triangles)
-        matrix = np.asarray(target.matrix_world, dtype=np.float64)
-        points = (vertices.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]) * scale
-        if not np.isfinite(points).all():
-            raise ValueError(f"{obj.name}: non-finite world coordinates")
-        return points, triangles.reshape(-1, 3)
-    finally:
-        if layer == "EVALUATED":
-            target.to_mesh_clear()
+        owners = np.empty(count, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("polygon_index", owners)
+        return vertices.reshape(-1, 3), triangles.reshape(-1, 3), owners
+
+    normals = None
+    if layer == "EVALUATED":
+        with _evaluated_mesh(obj) as (target, mesh):
+            vertices, triangles, owners = arrays(mesh)
+            matrix = np.asarray(target.matrix_world, dtype=np.float64)
+            vectors = _area_vectors(vertices, triangles, matrix[:3, :3], scale)
+            if normal_options is not None:
+                normals = corner_audit.measure(mesh, vertices, triangles, owners, vectors,
+                                               matrix, scale, normal_options, obj.data.is_editmode)
+    else:
+        matrix = np.asarray(obj.matrix_world, dtype=np.float64)
+        if obj.data.is_editmode:
+            # The Mesh may still contain pre-edit topology. Never flush it or
+            # assign indices on the user's BMesh, including shared edit data.
+            bm = bmesh.from_edit_mesh(obj.data)
+            budget(sum(len(face.verts) - 2 for face in bm.faces))
+            indices = {v: i for i, v in enumerate(bm.verts)}
+            vertices = np.asarray([tuple(v.co) for v in bm.verts], dtype=np.float64)
+            face_ids = {face: i for i, face in enumerate(bm.faces)}
+            tessellation = bm.calc_loop_triangles()
+            triangles = np.asarray([[indices[loop.vert] for loop in tri]
+                                    for tri in tessellation], dtype=np.int32)
+            owners = np.asarray([face_ids[tri[0].face] for tri in tessellation], dtype=np.int32)
+            budget(len(triangles))
+        else:
+            vertices, triangles, owners = arrays(obj.data)
+        vectors = _area_vectors(vertices, triangles, matrix[:3, :3], scale)
+    points = (vertices @ matrix[:3, :3].T + matrix[:3, 3]) * scale
+    if not np.isfinite(points).all():
+        raise ValueError(f"{obj.name}: non-finite world coordinates")
+    return points, triangles, _area_evidence(triangles, owners, vectors), normals
 
 
 def _strict(a, b):
@@ -174,11 +253,25 @@ def _surface_crossings(faces, other_faces=None):
     area2 = np.linalg.norm(normals, axis=1)
     usable = np.flatnonzero(area2 > 1e-14)
     degenerate = len(faces) - len(usable)
+    split = len(usable) if other_faces is None else int(np.searchsorted(usable, left_count))
+    if not split or (other_faces is not None and split == len(usable)):
+        # Neither the strict nor the coplanar test ran. Never publish a zero-hit
+        # conclusion when the entire surface on either side was filtered out.
+        totals, valid = [left_count], [split]
+        if other_faces is not None:
+            totals.append(len(other_faces))
+            valid.append(len(usable) - split)
+        status = "unverified_no_valid_triangles"
+        return {"status": status, "reason": "至少一侧没有可供检测的非退化三角面。",
+                "valid_triangles_by_input": valid,
+                "excluded_by_input": [n - v for n, v in zip(totals, valid)],
+                "degenerate_triangles_excluded": degenerate, "tested_pairs": 0,
+                "bounds_overlap_pairs": 0, "samples": [],
+                "coplanar": {"status": status, "samples": []}}
     faces, normals = faces[usable], normals[usable] / area2[usable, None]
     minimum, maximum = faces.min(axis=1), faces.max(axis=1)
     centers = faces.mean(axis=1)
-    split = len(usable) if other_faces is None else int(np.searchsorted(usable, left_count))
-    leaves = _blocks(centers[:split], minimum[:split], maximum[:split]) if split else []
+    leaves = _blocks(centers[:split], minimum[:split], maximum[:split])
     right_leaves = None
     if other_faces is not None:
         right_leaves = [(ids + split, low, high)
@@ -230,13 +323,39 @@ def _self_crossings(points, triangles):
 
 
 def _closed(triangles):
+    """Each edge has opposite uses and each vertex has one cyclic face fan."""
+    if not len(triangles):
+        return False
     pairs = triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
     ordered = np.sort(pairs, axis=1)
     _, inverse, counts = np.unique(ordered, axis=0, return_inverse=True, return_counts=True)
     if np.any(counts != 2) or np.any(pairs[:, 0] == pairs[:, 1]):
         return False
     orientation = np.where(pairs[:, 0] < pairs[:, 1], 1, -1)
-    return bool(np.all(np.bincount(inverse.ravel(), weights=orientation) == 0))
+    edge_ids = inverse.ravel()
+    if np.any(np.bincount(edge_ids, weights=orientation) != 0):
+        return False
+
+    # From a directed edge u->v, cross to its twin v->u, then take the
+    # next edge u->w in that triangle. Each cycle stays at one vertex.
+    # Separate components are legal, two cycles at the same vertex are not.
+    twins = np.argsort(edge_ids, kind="stable").reshape(-1, 2)
+    successor = np.empty(len(pairs), dtype=np.int32)
+    opposite = twins[:, ::-1]
+    successor[twins] = opposite + 1 - 3 * (opposite % 3 == 2)
+    seen = bytearray(len(pairs))
+    fans = 0
+    for start in range(len(pairs)):
+        if seen[start]:
+            continue
+        fans += 1
+        edge = start
+        while not seen[edge]:
+            seen[edge] = 1
+            edge = successor[edge]
+        if successor[successor[start]] == start:  # doubled back-to-back triangle
+            return False
+    return fans == len(np.unique(pairs[:, 0]))
 
 
 def _intervals(faces, origin, direction):
@@ -288,7 +407,7 @@ def _relation(a, b):
 def run(params):
     scene = bpy.context.scene
     scale = scene.unit_settings.scale_length * 1000
-    allowed = {"objects", "representations", "self_intersection", "max_triangles", "probes", "pairs", "measurements"}
+    allowed = {"objects", "representations", "self_intersection", "max_triangles", "probes", "pairs", "measurements", "corner_normals"}
     if not isinstance(params, dict) or "objects" not in params or params.keys() - allowed:
         raise ValueError("Specify objects and recognized geometry audit options")
     names = params["objects"]
@@ -303,8 +422,13 @@ def run(params):
             or type(check) is not bool or not isinstance(probes, list) or len(probes) > 128
             or type(limit) is not int or not 1 <= limit <= MAX_TRIANGLES):
         raise ValueError("Invalid objects, representations, triangle budget or probe list")
-    if not check and not (probes or pairs or measurements):
-        raise ValueError("Select self_intersection, an object pair, or at least one probe or measurement")
+    normal_options = params.get("corner_normals")
+    if "corner_normals" in params:
+        corner_audit.validate(normal_options)
+        if "EVALUATED" not in layers:
+            raise ValueError("corner_normals requires the EVALUATED representation")
+    if not check and not (probes or pairs or measurements or normal_options):
+        raise ValueError("Select self_intersection, an object pair, a probe, a measurement or corner_normals")
     if (len(set(names)) != len(names) or len(set(layers)) != len(layers)
             or not math.isfinite(scale) or scale <= 0):
         raise ValueError("Expected unique object names and representations, and a positive scene unit")
@@ -332,14 +456,17 @@ def run(params):
         rays.append({**probe, "direction": (direction / length).tolist(), "representations": {layer: {"objects": {}} for layer in layers}})
     pair_meshes = {}
     paired = {name for pair in pairs for name in pair}
+    bpy.context.view_layer.update()
     for name in names:
         obj = bpy.context.view_layer.objects.get(name)
         if obj is None or obj.type != "MESH":
             raise ValueError(f"Expected mesh in the active view layer: {name}")
         records[name] = {}
         for layer in layers:
-            points, tris = _positions(obj, layer, scale, limit)
-            row = {"triangles": len(tris)}
+            points, tris, areas, normals = _positions(obj, layer, scale, limit, normal_options)
+            row = {"triangles": len(tris), "area_mm2": areas}
+            if normals is not None:
+                row["corner_normals"] = normals
             records[name][layer] = row
             if check:
                 row["self_intersection"] = _self_crossings(points, tris)
@@ -349,13 +476,13 @@ def run(params):
             pending = [item for item in measured if item["object"] == name]
             if selected or pending:
                 closed = _closed(tris)
+                row["closed_oriented_edges"] = closed
             if pending:
                 answers = precision_inspect.measure(points, tris, closed, pending)
                 for item, answer in zip(pending, answers):
                     item["representations"][layer] = answer
             if selected:
                 faces = points[tris]
-                row["closed_oriented_edges"] = closed
                 for ray in selected:
                     hit = _intervals(faces, np.asarray(ray["point_mm"]), np.asarray(ray["direction"])) if closed else {"status": "open_or_nonmanifold"}
                     ray["representations"][layer]["objects"][name] = hit
@@ -368,17 +495,29 @@ def run(params):
             "scene": scene.name, "view_layer": bpy.context.view_layer.name,
             "unit_system": scene.unit_settings.system, "mm_per_bu": scale,
             "objects": records, "probes": rays,
+            "area_coverage": "Actual areas in square millimetres, excluding world translation. "
+                             "Face area is the magnitude of the summed triangle area vectors. "
+                             "Witness indices use the current representation's zero-based iteration order. "
+                             "Screening only. Limits do not change crossing tests or certify QA coverage.",
             "coverage": "Per-object transverse triangle interior crossings and separate coplanar area overlaps. "
                         "Point, edge and tangential contacts and degenerate triangles are excluded. "
                         "Tests use millimetre tolerances and bounded candidate counts. Occupancy intervals are local "
-                        "to each stated line and pose and require a closed, oriented mesh."}
+                        "to each stated line and pose and require opposite edge uses and a single fan per vertex. "
+                        "Topology alone does not certify a solid or global containment."}
+    if normal_options is not None:
+        result["corner_normal_coverage"] = corner_audit.COVERAGE
     if "pairs" in params:
-        def faces(name, layer):
-            points, tris = pair_meshes[name, layer]
-            return points[tris]
+        def compare(left, right, layer):
+            a, ta = pair_meshes[left, layer]
+            b, tb = pair_meshes[right, layer]
+            report = _surface_crossings(a[ta], b[tb])
+            if "valid_triangles_by_input" in report:
+                report["invalid_objects"] = [name for name, count in
+                                             zip((left, right), report["valid_triangles_by_input"]) if not count]
+            return report
 
         result["pairs"] = [{"objects": [left, right], "representations": {
-            layer: _surface_crossings(faces(left, layer), faces(right, layer)) for layer in layers
+            layer: compare(left, right, layer) for layer in layers
         }} for left, right in pairs]
         result["pair_coverage"] = ("Specified cross-object surface pairs only. Strict crossings and coplanar area are separate. "
                                    "Containment, clearance and swept motion require their own checks.")
