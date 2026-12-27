@@ -13,6 +13,7 @@ $ctl = './blenderctl.ps1'
 # 列出全部网格工具与对象/修改器工具 ID，或查单个工具的完整字段
 & $ctl model flow-tools
 & $ctl model flow-tools --tool native.bevel
+& $ctl model flow-tools --tool native.bake_edge
 & $ctl model flow-tools --tool native.loop_cut_slide
 
 # 分别查看三大只读检查入口的请求 JSON 规范
@@ -27,6 +28,7 @@ $ctl = './blenderctl.ps1'
 |---|---|---|---|
 | **配准参考与建基准** | Image Empty 正交锁轴、3D 游标、自定义变换坐标系 | **Reference Contours / 可编辑工作平面**：`reference_contour`（提取正交外轮廓）、`profile_work_plane_create/update`（面/边正交工作平面）、`section_surface`（具名截面搭四边母面）、`surface_project_path`（向求值母面投射 3D 路径） | 工作平面保持无缩放、无剪切正交标架；修改控制笼后同步核对依赖面/边索引 |
 | **精准选区与保护区** | 原生环选（`Alt+左键`）、边环（`Ctrl+Alt+左键`）、原生选区历史 | **编辑模式 → 选择 → 硬表面选取**：支持 `edge_loop`、`edge_ring`、`vertex_loop`、`face_loop`、坐标范围 `box` 与显式索引；批处理用 `protect` 选择器锁点/边/面 | 先在单对象编辑模式切到目标域并转视角看背面高亮；GUI 环选优先用原生环选或「硬表面选取」菜单确认实选结果；需要同时锁定边连接或面归属时，在磁盘请求里明示 `EDGE`/`FACE` 保护选择器 |
+| **选边微倒角** | 在独立副本中选择目标棱，转到背面核对端头 | [烘焙倒角标记](bake-edges.md) `native.bake_edge` | 同宽回选后按位置缩小到目标。保持锐利是可改写的意图，禁改边需另加写入保护。 |
 | **对齐、圆化与理线** | `S+轴+0` 压平、`G+G` Edge Slide、原生 Circularize / Space Evenly / Flatten | **工作台对齐与理线**：`align.axis/plane/reference`、`mesh.snap_symmetry`、内置 `looptools.circle/space/curve/flatten/relax`、内置 `edgeflow.set_flow/set_curve/set_linear/set_vertex_curve`、`looptools.gstretch`（沿标线拉伸） | 曲面整圆关闭 `Flatten`；`Set Flow` 与 `Relax` 选中拓扑干净的一小段并固定两端，避免压薄壁厚或拉扁孔径 |
 | **切面、卡线、翻边与开孔** | 环切（`Ctrl+R`）、刀切（`K`）、内插（`I`）、倒角（`Ctrl+B`）、区域挤出（`Alt+E`）、`Grid Fill`、`Bridge Edge Loops` | **工作台网格成形**：`native.loop_cut_slide`（视口 **Alt+R** 或签名 CLI）、`native.split_face`（凸平面单面拆面）、`native.inset`、`native.bevel`、`native.flange`（沿开边逐站挤翻边）、`edit_mesh_tools.offset_edges`、`native.grid_fill`、`native.bridge`、`patch.quad_grid`、`form.hole/recess/push_pull/lathe` | 四边面带卡线见[工作台环切](#用工作台环切卡线)。跨多面斜切直接用原生 Knife；`vertex.connect` 用于建开放连边，切既有面用 `native.split_face` 或原生 `J`/`K`；跨折面凹槽与翻边分段沿局部方向挤出，不用平均法向整段压入；`form.recess` 逐面沉孔走区域模式或原生内插+挤出 |
 | **可换刀体、分件与承座** | 原生 `P` 分离、实时 `Boolean` 修改器 | **刀体、分件与局部返修**：`profile_dimension_create/resize`（圆/槽/多边形尺寸刀体）、`surface_path_cutter`（闭合 3D 轮廓棱柱刀）、`boolean_batch/rebind/slice/consumers`、`shell_extract`、`shell_panel_seat/resize`（缓弧面共边盖板与承座）、`fillet_strip_refit`（重定已应用圆角宽）、`boolean_seam_cleanup` | 换刀或改共用刀前先跑 `boolean_consumers` 核对所有受影响零件；`shell_panel_seat` 适用于无折叠的局部高度场开口，跨折深翻边直接手建四边返边 |
@@ -78,6 +80,41 @@ $ctl = './blenderctl.ps1'
   - **间隙与包容测线（`probes`）**：给定世界毫米起点与方向，读取两闭合件的材料占据区间，查清缝宽与内部包裹侵入；开放壳另辅以剖面和首命中检查；射线贴边报 `ambiguous_boundary` 时加一个小偏移邻站复测。
   - **通孔净径（`BORE`）**：在孔口、腰部、出口取站位并给足角采样分辨率（正多边孔取边数的两倍以覆盖平边弦距），核对实测拟合中心、最小净径与轴向贯通；超射线预算时按站拆批。
   - **实测壁厚（`WALL`）**：给近表面世界毫米测点，沿向内法向读取对面距离，重点抽查折角和最薄残壁。
+
+### 首次写入一条倒角标记
+
+以下 PowerShell 7 示例配合 blenderctl 1.0.5 和 Hard Surface Workflow 0.3.14。先按[从部位找到边](bake-edges.md#从部位找到边)为自己的物体准备查询文件。`$targetBlend` 指向物体模式下的白模副本，`$lookup` 指向查询文件，`$work` 指向本次新建的空目录。示例使用 `Scene`、`ViewLayer` 和第 1 帧，先按 `scene inspect` 的结果核对。工具入口 `$ctl` 见页首。
+
+```powershell
+$jobs = Join-Path $work 'jobs'
+$sha = (Get-FileHash -LiteralPath $targetBlend -Algorithm SHA256).Hash.ToLowerInvariant()
+$preview = & $ctl --jobs-dir $jobs model inspect $targetBlend --expected-sha256 $sha --flow-selection $lookup |
+    ConvertFrom-Json
+if (!$preview.ok) { throw ($preview.error | ConvertTo-Json) }
+$region = $preview.data.flow_selection
+$marks = $region.bake_edges
+if ($region.domain -ne 'EDGE' -or $region.count -ne 1 -or !$region.commit_selector -or
+    !$marks.mark_sha256 -or $marks.created -ne $false -or @($region.bake_static_issues.psobject.Properties).Count -gt 0) {
+    throw '只适用于允许首次标记的单条边，请核对选区和静态限制'
+}
+$region | Select-Object object, indices, affected, bake_selection, bake_triangles | ConvertTo-Json -Depth 12
+```
+
+核对位置、两侧用面和交接三角形。以下示例在这条边的每侧标记 0.25 mm。若有禁改边，在同一份文件上另查禁改区域，把完整的 `commit_selector` 放入 `protect` 数组，先从目标中排除禁改边。
+
+```powershell
+$manifest = Join-Path $work 'mark.json'
+$ctx = @{scene='Scene'; view_layer='ViewLayer'; frame=1; mode='OBJECT'
+         active_object=$region.object; selected_objects=@($region.object)}
+$params = @{mode='SET'; width_mm=0.25; create=$true; expected_mark_sha256=$marks.mark_sha256}
+$op = @{op='mesh.flow'; object=$region.object; tool='native.bake_edge'
+        selector=$region.commit_selector; params=$params; protect=@(); repeat=1}
+@{context=$ctx; operations=@($op)} | ConvertTo-Json -Depth 20 |
+    Out-File -LiteralPath $manifest -Encoding utf8NoBOM -NoClobber -ErrorAction Stop
+& $ctl --jobs-dir $jobs model prepare --file $targetBlend --expected-sha256 $sha --manifest $manifest
+```
+
+重新打开生成的候选，核对[标记、保护边和端头](bake-edges.md#看作用范围与冲突)。已存在标记层时，重新读取候选文件和选区，按[返修交接](bake-edges.md#agent-接手并交回)使用 `create=false`。
 
 ## 三、批处理与现场面板交接
 

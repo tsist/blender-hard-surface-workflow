@@ -31,6 +31,8 @@
 2. **只动规划内的边环或控制参数**：调整后同机位对比 L0 线框、L2 条形高光与关键截面，确认目标面带平顺跟随。
 3. **核对保护区与邻件**：确认固定地标、相邻分件的缝宽净空和非目标曲面保持原状；确认后记录改型对照图，交付工程保持定稿尺寸。
 
+**同名也按换件核对。** 先量新旧外缘到安装底面的距离和滑槽净宽，再查指定边、保护边与面槽。若止挡后移而名称和拓扑不变，旧高光仍可能停在旧位置。用[标记交接](bake-edges.md#同宽边只改一条)确认旧版失效，在新白模重选，正反两侧查看新边、旧位置和端头。
+
 ## 三、保存点位与精准回退
 
 每条活动工作线只维护三个清晰点位，保持目录轻便：
@@ -46,7 +48,7 @@
 使用公共 CLI 跑连续工序或精确调点出错时，可用本技能自带的两个只读规划脚本生成安全回退请求，再交给 `blenderctl` 执行：
 
 - **按工序回退（`scripts/plan_step_rewind.py`）**：把一次多步 `model.prepare` 作业回退到第 `N` 步（从 0 起算）之前，从父锚点干净重放前半段。
-  在支持 0.3.13 的 blenderctl 源码根目录执行。先按该仓库说明安装已验证的扩展包。将 `$skillRoot` 设为本技能目录的绝对路径，`$jobDir` 为成功作业目录，`$currentBlend` 为当前候选，`$rewindReqJson` 与 `$newJobsDir` 指向旧作业之外的新路径。下面的例子保留前两步。先检查规划结果，再提交新请求。
+  在支持 0.3.14 的 blenderctl 源码根目录执行。先按该仓库说明安装已验证的扩展包。将 `$skillRoot` 设为本技能目录的绝对路径，`$jobDir` 为成功作业目录，`$currentBlend` 为当前候选，`$rewindReqJson` 与 `$newJobsDir` 指向旧作业之外的新路径。下面的例子保留前两步。先检查规划结果，再提交新请求。
 
   ```powershell
   $tools = (Resolve-Path -LiteralPath './tools').Path
@@ -59,9 +61,10 @@
   核对父工程、摘要和步骤后执行 `./blenderctl.ps1 --jobs-dir $newJobsDir request $rewindReqJson`。重放会产生新候选。日志中的内存进度不能作为已保存的中间工程。若保存后仅查询失败，单独修正恢复文件里的查询。
 - **按指定顶点回退（`scripts/plan_vertex_rewind.py`）**：后续已经做了其他手调、只想撤回某次单步 `mesh.positions` 作业里的几个点时，用三方坐标比对生成反向坐标请求，自动保留后来的其他手调，遇冲突点自动停下提示。
   ```powershell
-  $script = './.agents/skills\blender-hard-surface-modeling\scripts\plan_vertex_rewind.py'
+  $tools = (Resolve-Path -LiteralPath './tools').Path
+  $script = Join-Path $skillRoot 'scripts/plan_vertex_rewind.py'
   & $blender --background --factory-startup --disable-autoexec --python-exit-code 1 `
-      --python $script -- --job $jobDir --current $currentBlend --output $vertexRewindJson --indices 0
+      --python $script -- --tools-root $tools --job $jobDir --current $currentBlend --output $vertexRewindJson --indices 0
   ```
   当返回 `request_created` 且退出码为 0 时，把 `$vertexRewindJson` 交给 `& $ctl --jobs-dir $newJobsDir request $vertexRewindJson` 执行并冷开复核。
 
@@ -73,11 +76,8 @@
 
 ```powershell
 $ctl    = './blenderctl.ps1'
-$blend  = (& $ctl discover --summary | ConvertFrom-Json).data.selected_blender.file
-$probe  = './.agents/skills\blender-modeling-review\scripts\commercial_qa_scorecard.py'
 
 & $ctl --jobs-dir $jobs --compact model inspect $targetBlend --expected-sha256 $sha --qa-profile render
-& $blend -b --factory-startup -P $probe -- probe --blend $targetBlend --stage white_model --target-level L2 --output "$batch\commercial-probe.json"
 ```
 
 - **G1 工程生死门**：新进程冷重开零报错；无负缩放、无非有限坐标；参考图已打包或路径干净；`REF_` 与 `CUTTER_` 集合内对象全部关掉 `hide_render`；细分修改器 `levels` 与 `render_levels` 一致。

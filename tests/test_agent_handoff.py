@@ -82,7 +82,7 @@ class AgentHandoff(unittest.TestCase):
         reports = []
         dialog = SimpleNamespace(action="BATCH", modifier_name="Slot", cutter_name=cutter.name,
                                  operation="DIFFERENCE", hide_cutter_render=True,
-                                 use_selection=True, report=lambda kind, text: reports.append(text))
+                                 use_selection=True, use_self=False, report=lambda kind, text: reports.append(text))
         dialog._cut = lambda *args: operator._cut(dialog, *args)
         ctx = SimpleNamespace(object=self.body, selected_objects=[self.body],
                               window_manager=SimpleNamespace(invoke_props_dialog=lambda op: {"RUNNING_MODAL"}))

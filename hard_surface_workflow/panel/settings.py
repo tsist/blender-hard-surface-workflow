@@ -27,6 +27,7 @@ SELECTOR_SOURCES = (
 )
 ALL_CATEGORIES = "__all__"
 NO_TOOL = "__none__"
+BAKE_EDGE = "native.bake_edge"
 
 CATALOG = {}
 CATALOG_ERROR = ""
@@ -228,6 +229,13 @@ def _category_items():
 
 
 def _on_target_update(self, context):
+    self.bake_overlay_slot = -1
+    self.bake_overlay_uv = ""
+    self.bake_overlay_filter_resolution = 0
+    self.bake_overlay_guard = False
+    self.bake_overlay_endpoints = False
+    self.bake_overlay_directions = False
+    self.bake_overlay_reflections = False
     invalidate_preview(
         self, "目标对象已更改，请重新预览选区。", require_preview=True
     )
@@ -250,6 +258,8 @@ def _on_search_update(self, context):
 
 def _on_tool_update(self, context):
     self.last_result = ""
+    if self.tool == BAKE_EDGE:
+        invalidate_preview(self, require_preview=True)
     desc = CATALOG.get(getattr(self, "tool", ""))
     set_status(
         self,
@@ -459,6 +469,9 @@ def _make_binding(tool_id, name, spec, annotations, used):
             annotations[prop] = bpy.props.FloatProperty(**keywords)
         elif kind == "string":
             choices = _enum_choices(spec)
+            if tool_id == BAKE_EDGE and name == "mode":
+                labels = {"SET": "指定宽度", "HOLD_SHARP": "保持锐利", "CLEAR": "清除标记"}
+                choices = [(v, labels.get(v, title), help_text) for v, title, help_text in choices]
             if tool_id == "native.bevel" and name == "affect":
                 # Append rather than reorder so saved enum values keep their indices.
                 choices.append(("AUTO", "自动", "随实际顶点或边选区决定倒角作用域"))
@@ -584,6 +597,9 @@ def _make_param_class(catalog):
         parameters = catalog[tool_id].get("parameters", {})
         for name, spec in parameters.items():
             if not isinstance(name, str) or not name:
+                continue
+            if tool_id == BAKE_EDGE and name == "expected_mark_sha256":
+                # This is a precondition from an explicit preview, never a user widget.
                 continue
             try:
                 binding = _make_binding(tool_id, name, spec, annotations, used)
@@ -730,6 +746,70 @@ def _make_settings_class(param_class):
             name="顶点组",
             description="目标对象上已存在的顶点组名称。",
             default="",
+        ),
+        "bake_influence": bpy.props.FloatProperty(
+            name="倒角影响权重", default=1.0, soft_min=0.0, soft_max=1.0, precision=3,
+            options={"SKIP_SAVE"},
+            description="0 保护原法线，1 完整应用倒角。选本槽覆盖或基础权重按钮写入选中点和边端点",
+        ),
+        "bake_overlay": bpy.props.BoolProperty(
+            name="显示边标记和作用范围", default=False, options={"SKIP_SAVE"},
+            description="编辑模式显示已写入的实际宽度、冲突边和本次保护边，不模拟烘焙高光",
+            update=lambda self, context: _tag_redraw(context),
+        ),
+        "bake_overlay_slot": bpy.props.IntProperty(
+            name="预览槽（-1 全部）", default=-1, min=-1, max=32766, options={"SKIP_SAVE"},
+            description="按槽号预览。-1 时叠加显示全部槽，回选和覆盖使用活动槽。基础权重和边标记不限槽",
+            update=lambda self, context: _tag_redraw(context),
+        ),
+        "bake_overlay_uv": bpy.props.StringProperty(
+            name="交付 UV", default="", options={"SKIP_SAVE"},
+            description="留空时按活动 UV 检查权重，不估算边带宽度。不切换活动 UV",
+            update=lambda self, context: _tag_redraw(context),
+        ),
+        "bake_overlay_resolution": bpy.props.IntProperty(
+            name="法线图边长", default=1024, min=64, max=2048, options={"SKIP_SAVE"},
+            description="与材质端请求和原基础法线图保持一致。独立高度图可用不同尺寸",
+            update=lambda self, context: _tag_redraw(context),
+        ),
+        "bake_overlay_filter_resolution": bpy.props.IntProperty(
+            name="缩图边长", default=0, soft_min=0, soft_max=2048, options={"SKIP_SAVE"},
+            description="填 1 到法线图边长的整数，0 关闭宽度、保护范围和端头收束的缩图预估。实际过滤效果需在材质端复核",
+            update=lambda self, context: _tag_redraw(context),
+        ),
+        "bake_overlay_guard": bpy.props.BoolProperty(
+            name="预估保持锐利范围", default=False, options={"SKIP_SAVE"},
+            description="检查原图、逐级减半和目标尺寸。蓝色外框表示指定边可能受保护的区段，仅供预览，烘焙需在材质端另设",
+            update=lambda self, context: _tag_redraw(context),
+        ),
+        "bake_overlay_endpoints": bpy.props.BoolProperty(
+            name="预览端头收束", default=False, options={"SKIP_SAVE"},
+            description="从指定边与保持锐利边的接点出发，白段表示两侧共同保留原法线的范围，亮绿段表示逐渐恢复倒角的范围。仅作预览，需在材质端另设",
+            update=lambda self, context: _tag_redraw(context),
+        ),
+        "bake_overlay_directions": bpy.props.BoolProperty(
+            name="显示沿棱方向", default=False, options={"SKIP_SAVE"},
+            description="品红箭头从保护端指向亮带中段，仅示意沿棱渐收的法线沿棱分量方向，不表示完整法线或强度。亮绿段过短时请放大查看",
+            update=lambda self, context: _tag_redraw(context),
+        ),
+        "bake_overlay_reflections": bpy.props.BoolProperty(
+            name="查看选中边的反射方向", default=False, options={"SKIP_SAVE"},
+            description="按当前视向估算两侧半带宽处指向光源的世界方向，忽略材质、遮挡和贴图过滤",
+            update=lambda self, context: _tag_redraw(context),
+        ),
+        "bake_overlay_extended": bpy.props.BoolProperty(
+            name="凸棱与盒角", default=False, options={"SKIP_SAVE"},
+            description="单条凸棱外法线转角 20° 至 140°。盒角须三棱同宽，外法线转角 60° 至 110°，"
+                        "面内角 60° 至 120°。仅影响显示，烘焙需在 Surface 另选",
+            update=lambda self, context: _tag_redraw(context),
+        ),
+        "bake_protect_edges": bpy.props.StringProperty(
+            name="保护边", description="边索引，如 1,5-7。选中受保护边时整次取消",
+            update=lambda self, context: _tag_redraw(context) if self.tool == BAKE_EDGE else _on_selector_update(self, context),
+        ),
+        "bake_protect_faces": bpy.props.StringProperty(
+            name="保护面", description="面索引，如 2,4。保护这些面的全部边",
+            update=lambda self, context: _tag_redraw(context) if self.tool == BAKE_EDGE else _on_selector_update(self, context),
         ),
         "allow_expansion": bpy.props.BoolProperty(
             name="允许扩大选区",
@@ -925,6 +1005,11 @@ def collect_params(settings, tool_id):
             )
         else:
             raise ValueError("参数“{}”的绑定类型未知。".format(binding.label))
+    if tool_id == BAKE_EDGE:
+        if set(result) != {"mode", "width_mm", "create"}:
+            raise ValueError("倒角标记工具参数不完整，请核对版本。")
+        if result["mode"] != "SET":
+            result["width_mm"] = 0.0
     return result
 
 
@@ -1052,6 +1137,8 @@ def execution_sha256(settings):
                 return None
             group = [group, protected["region_sha256"]]
         payload = [tool, params, int(settings.repeat), bool(settings.allow_expansion), group]
+        if tool == BAKE_EDGE:
+            payload.extend([settings.bake_protect_edges, settings.bake_protect_faces])
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError, RuntimeError):
         # A selection-only preview is still useful without a valid tool.
@@ -1060,7 +1147,7 @@ def execution_sha256(settings):
 
 
 def store_preview(settings, resolved, source=None, object_name="",
-                  object_uid=0, mesh_name="", mesh_uid=0):
+                  object_uid=0, mesh_name="", mesh_uid=0, bake_preview=None):
     """Persist a resolved preview so execute can reuse the exact indices."""
     if not valid_resolved(resolved):
         raise ValueError("core 返回的预览缺少 domain/indices/topology_sha256。")
@@ -1077,6 +1164,8 @@ def store_preview(settings, resolved, source=None, object_name="",
         if key in resolved:
             value[key] = resolved[key]
     value["execution_sha256"] = execution_sha256(settings)
+    if bake_preview is not None:
+        value["bake_preview"] = bake_preview
     settings.preview_json = json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )

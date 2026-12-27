@@ -17,7 +17,13 @@ from tempfile import NamedTemporaryFile
 import bpy
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools" / "blenderctl"))
+# A copied skill has no fixed location relative to the trusted CLI checkout.
+bootstrap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+bootstrap.add_argument("--tools-root", type=Path, required=True)
+tools = bootstrap.parse_known_args(sys.argv[sys.argv.index("--") + 1:])[0].tools_root
+if not tools.is_absolute() or not (tools / "blenderctl" / "model_contract.py").is_file():
+    bootstrap.error("Supply the absolute tools directory from the matching blenderctl checkout")
+sys.path.insert(0, str(tools.resolve() / "blenderctl"))
 from model_contract import normalize
 from modeling import bounded, topology
 from protocol import Failure, SCHEMA, digest
@@ -231,7 +237,7 @@ def plan(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, parents=[bootstrap], allow_abbrev=False)
     parser.add_argument("--job", required=True, help="Absolute directory of the old successful CLI job")
     parser.add_argument("--current", required=True, help="Absolute path to the current saved descendant")
     parser.add_argument("--output", required=True, help="Absolute path for the new standard CLI request")

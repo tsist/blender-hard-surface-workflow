@@ -1,5 +1,6 @@
 """View3D sidebar drawing for the hard surface workflow."""
 
+import json
 import textwrap
 
 import bmesh
@@ -39,6 +40,88 @@ def _display_target(context, settings):
     if obj is not None and getattr(obj, "type", None) == "MESH":
         return obj
     return None
+
+
+def _bake_blocked(target):
+    from .. import bake_edges
+    return target is None or bool(bake_edges.static_issues(target))
+
+
+def _bake_current(target, settings):
+    from . import bake_overlay
+    return bake_overlay.preview_current(target, settings)
+
+
+def _draw_bake_slot_scope(box, target, settings):
+    from .. import bake_slot_scope
+    scope = box.box()
+    scope.prop(settings, "bake_overlay_slot")
+    if target is None:
+        return
+    try:
+        index, name = bake_slot_scope.resolve_slot(target, settings.bake_overlay_slot)
+    except ValueError as exc:
+        scope.label(text=str(exc), icon="ERROR")
+        return
+    source = "活动槽" if settings.bake_overlay_slot == -1 and target.material_slots else "槽"
+    scope.label(text=f"本次覆盖 · {source} {index} · {name}")
+    scope.label(text="共享点只改本槽，清除后沿用基础。", icon="INFO")
+    row = scope.row()
+    row.enabled = not _bake_blocked(target)
+    text = "查看本槽范围并回选" if target.mode == "EDIT" else "查看本槽范围"
+    row.operator("hard_surface.inspect_bake_slot_scope", text=text, icon="RESTRICT_SELECT_OFF")
+    row = scope.row(align=True)
+    row.enabled = not _bake_blocked(target)
+    row.operator("hard_surface.set_bake_slot_mask", text="写入本槽覆盖").clear = False
+    row.operator("hard_surface.set_bake_slot_mask", text="清除选区覆盖").clear = True
+    scope.operator("hard_surface.inspect_bake_slot_mask", icon="INFO")
+
+
+def _draw_bake_revision(box, target):
+    from . import operators
+    revision = box.box()
+    op = "hard_surface.bake_revision"
+    if operators._revision is None:
+        revision.label(text="返修对照仅在本次打开期间保留。")
+        row = revision.row()
+        row.enabled = not _bake_blocked(target)
+        row.operator(op, text="记录返修前状态").action = "CAPTURE"
+        return
+    owner, mesh, before = operators._revision
+    revision.label(text=f"返修前状态 · {before.object_name}")
+    if target and (target.session_uid, target.data.session_uid) == (owner, mesh):
+        revision.operator(op, text="查看返修范围", icon="INFO").action = "COMPARE"
+        if target.mode == "EDIT":
+            row = revision.row(align=True)
+            for domain, label in (("EDGE", "变化边"), ("VERT", "权重变化点"), ("FACE", "相邻面")):
+                row.operator("hard_surface.reselect_bake_revision", text="回选" + label).domain = domain
+        else:
+            revision.label(text="编辑模式下可回选变化项。")
+    else:
+        revision.label(text="请切回记录时的网格。", icon="ERROR")
+    revision.operator(op, text="清除对照").action = "CLEAR"
+
+
+def _draw_bake_preview(info, marks):
+    current, changes = marks["selection"], marks["changes"]
+    info.label(text="预览时选区内，未标记 {} 条".format(current["unmarked_count"]))
+    info.label(text="保持锐利 {} 条，指定宽度 {} 条".format(
+        current["hold_count"], current["set_count"]))
+    if current["width_count"]:
+        low, high = current["min_width_mm"], current["max_width_mm"]
+        span = f"{low:.7g}"
+        if low != high:
+            digits = 9 if span == f"{high:.7g}" else 7
+            span = f"{low:.{digits}g} – {high:.{digits}g}"
+        info.label(text="共 {} 种宽度，{} mm".format(current["width_count"], span))
+    action = {"SET": "指定宽度", "HOLD_SHARP": "保持锐利", "CLEAR": "清除标记"}[changes["mode"]]
+    info.label(text="{}，将改动 {} 条边".format(action, changes["changed"]))
+    verb = "清除" if changes["mode"] == "CLEAR" else "覆盖"
+    if changes["replaced_hold_count"]:
+        info.label(text="将{} {} 条保持锐利标记".format(verb, changes["replaced_hold_count"]), icon="ERROR")
+    if changes["replaced_set_count"]:
+        info.label(text="将{} {} 条已有宽度".format(verb, changes["replaced_set_count"]), icon="INFO")
+    info.label(text="仅本次保护 {} 条边".format(marks["protected_count"]))
 
 
 def _active_element_index(target, element_type):
@@ -83,6 +166,9 @@ def _draw_status(layout, settings):
     if not status:
         return
     kind = getattr(settings, "status_kind", "INFO")
+    if (settings.tool == state.BAKE_EDGE and settings.preview_json and kind == "SUCCESS"
+            and not _bake_current(_display_target(bpy.context, settings), settings)):
+        kind, status = "WARNING", "倒角标记预览已过期，请重新预览。"
     box = layout.box()
     box.alert = kind == "ERROR"
     lines = _wrap(status, width=52, limit=8)
@@ -260,8 +346,87 @@ def _draw_parameters(layout, context, settings):
     layout.use_property_split = True
     layout.use_property_decorate = False
     box = layout.box()
-    for binding in bindings:
-        _draw_parameter(box, params, binding)
+    if settings.tool == state.BAKE_EDGE:
+        from .. import bake_edges
+        target = _display_target(context, settings)
+        box.operator("hard_surface.inspect_bake_triangles", text="查看原网格交接三角面", icon="MESH_DATA")
+        if target is not None:
+            for message in bake_edges.static_issues(target).values():
+                box.label(text=message, icon="ERROR")
+        fields = {b.name: b.prop for b in bindings}
+        if not {"mode", "width_mm", "create"} <= fields.keys():
+            box.label(text="标记工具参数不完整，请检查版本。", icon="ERROR")
+            return
+        box.prop(params, fields["mode"], text="边标记")
+        box.prop(params, fields["width_mm"], text="每侧宽度 (mm)")
+        if getattr(params, fields["mode"]) != "SET":
+            box.label(text="宽度仅用于回选，写入宽度为零。")
+        box.prop(params, fields["create"], text="首次创建标记层")
+        box.label(text="只写标记，不改变轮廓或生成贴图。", icon="INFO")
+        if context.mode != "OBJECT":
+            box.label(text="交接前切回物体模式，另存标记副本。", icon="INFO")
+        row = box.row(align=True)
+        row.enabled = not _bake_blocked(target)
+        row.operator("hard_surface.reselect_bake_edges", text="回选同宽边").mode = "SET"
+        row.operator("hard_surface.reselect_bake_edges", text="回选保持锐利").mode = "HOLD_SHARP"
+        box.prop(settings, "bake_protect_edges", text="保护边索引")
+        box.prop(settings, "bake_protect_faces", text="保护面索引")
+        box.label(text="例如 1,5-7。保护面会锁定其全部边。")
+        box.prop(settings, "bake_influence", slider=True)
+        box.label(text="选点或边后写入。0 保护，1 完整倒角。")
+        _draw_bake_slot_scope(box, target, settings)
+        mask = box.box()
+        mask.label(text="基础权重影响所有未覆盖的槽。")
+        row = mask.row(align=True)
+        row.enabled = not _bake_blocked(target)
+        row.operator("hard_surface.set_bake_influence", text="写入基础权重").restore = False
+        row.operator("hard_surface.set_bake_influence", text="恢复选区为 1").restore = True
+        mask.operator("hard_surface.inspect_bake_influence", text="查看全网格基础权重", icon="INFO")
+        row = mask.row()
+        row.enabled = not _bake_blocked(target)
+        row.operator_context = "INVOKE_DEFAULT"
+        row.operator("hard_surface.remove_bake_influence", icon="TRASH")
+        if context.mode == "OBJECT" and target and target.type == "MESH":
+            mask.prop_search(settings, "bake_overlay_uv", target.data, "uv_layers")
+            if not settings.bake_overlay_uv:
+                mask.label(text="留空按活动 UV 检查权重。")
+            mask.prop(settings, "bake_overlay_resolution")
+            mask.operator("hard_surface.inspect_bake_weight_map", icon="IMAGE_DATA")
+        _draw_bake_revision(box, target)
+        box.prop(settings, "bake_overlay")
+        if settings.bake_overlay:
+            from . import bake_overlay
+            if settings.bake_overlay_slot >= 0:
+                box.label(text="边标记和基础权重不限预览槽。", icon="INFO")
+            if target and target.type == "MESH":
+                if context.mode != "OBJECT":
+                    box.prop_search(settings, "bake_overlay_uv", target.data, "uv_layers")
+                if settings.bake_overlay_uv:
+                    if context.mode != "OBJECT":
+                        box.prop(settings, "bake_overlay_resolution")
+                    box.label(text="按基础法线图估算，高度图尺寸另计")
+                    box.prop(settings, "bake_overlay_filter_resolution")
+                    if not settings.bake_overlay_filter_resolution:
+                        box.label(text="0 关闭，可填至法线图边长")
+                    guard = box.row()
+                    guard.enabled = (0 < settings.bake_overlay_filter_resolution
+                                     <= settings.bake_overlay_resolution)
+                    guard.prop(settings, "bake_overlay_guard")
+                box.prop(settings, "bake_overlay_endpoints")
+                if settings.bake_overlay_endpoints:
+                    box.prop(settings, "bake_overlay_directions")
+            box.prop(settings, "bake_overlay_extended")
+            if settings.bake_overlay_extended:
+                box.label(text="盒角三棱同宽，外法线转角 60°–110°")
+                box.label(text="面内角 60°–120°，含非直角")
+                box.label(text="仅预览，烘焙需在 Surface 另选凸棱与盒角")
+            box.label(text="青实线指定，橙短虚线保持锐利")
+            box.label(text="紫长虚线为本次预览保护边")
+            box.prop(settings, "bake_overlay_reflections")
+            bake_overlay.draw_feedback(box, target, settings)
+    else:
+        for binding in bindings:
+            _draw_parameter(box, params, binding)
     layout.separator()
     layout.operator("hard_surface.reset_params", text="重置参数", icon="FILE_REFRESH")
 
@@ -342,7 +507,11 @@ def _draw_selection(layout, context, settings):
     row.operator("hard_surface.preview_selection", text="预览并高亮", icon="RESTRICT_SELECT_OFF")
     row.operator("hard_surface.clear_preview", text="清除", icon="CANCEL")
 
-    if settings.preview_json:
+    if settings.tool == state.BAKE_EDGE and _bake_blocked(target):
+        layout.label(text="当前目标不适用倒角标记，请查看参数提示。", icon="ERROR")
+    elif settings.tool == state.BAKE_EDGE and settings.preview_json and not _bake_current(target, settings):
+        layout.label(text="倒角标记预览已过期，请重新预览。", icon="ERROR")
+    elif settings.preview_json:
         info = layout.box()
         domain = state.DOMAIN_LABELS.get(
             settings.preview_domain, settings.preview_domain
@@ -353,6 +522,12 @@ def _draw_selection(layout, context, settings):
         )
         if settings.preview_object_name:
             info.label(text="对象：{}".format(settings.preview_object_name))
+        if settings.tool == state.BAKE_EDGE:
+            try:
+                marks = json.loads(settings.preview_json)["bake_preview"]
+                _draw_bake_preview(info, marks)
+            except (ValueError, TypeError, KeyError):
+                info.label(text="请重新预览标记。", icon="ERROR")
         info.label(text="拓扑指纹：{}…".format(settings.preview_hash[:12]))
         info.prop(settings, "show_indices", text="显示索引")
         if settings.show_indices and settings.preview_indices:
@@ -371,6 +546,8 @@ def _draw_selection(layout, context, settings):
                     "需要重新预览：上次预览已失效、目标变化或拓扑已改变。",
                     width=52, limit=3)):
                 warning.label(text=line, icon="ERROR" if index == 0 else "NONE")
+        elif settings.tool == state.BAKE_EDGE:
+            layout.label(text="写入标记前请先预览边。", icon="INFO")
         else:
             layout.label(text="先预览选区，再执行；首次执行会自动预览。", icon="INFO")
 
@@ -380,9 +557,16 @@ def _draw_run(layout, context, settings):
     target = _display_target(context, settings)
     box = layout.box()
     box.label(text="执行", icon="PLAY")
-    box.prop(settings, "repeat", text="核心重复次数", slider=True)
-    box.prop(settings, "use_protect", text="保护顶点组")
-    if settings.use_protect:
+    baking = settings.tool == state.BAKE_EDGE
+    if baking:
+        box.label(text="保护边请填写边或面索引，顶点组无效。")
+        if settings.use_protect:
+            box.prop(settings, "use_protect", text="请关闭顶点组保护")
+    else:
+        box.prop(settings, "use_protect", text="保护顶点组")
+    if not baking or settings.repeat != 1:
+        box.prop(settings, "repeat", text="核心重复次数", slider=True)
+    if not baking and settings.use_protect:
         if target is not None:
             box.prop_search(
                 settings, "protect_group", target, "vertex_groups", text="顶点组"
@@ -394,7 +578,8 @@ def _draw_run(layout, context, settings):
                 box.label(text="目标对象不存在该顶点组。", icon="ERROR")
         else:
             box.prop(settings, "protect_group", text="顶点组")
-    box.prop(settings, "allow_expansion", text="允许扩大选区")
+    if not baking or settings.allow_expansion:
+        box.prop(settings, "allow_expansion", text="允许扩大选区")
 
     if descriptor is not None:
         if descriptor.get("topology_changes"):
@@ -402,6 +587,8 @@ def _draw_run(layout, context, settings):
         label = descriptor.get("label") or descriptor["tool"]
         column = box.column()
         column.scale_y = 1.35
+        if baking:
+            column.enabled = _bake_current(target, settings)
         column.operator(
             "hard_surface.execute",
             text="执行：{}".format(label),
@@ -411,7 +598,7 @@ def _draw_run(layout, context, settings):
         box.label(text="请选择工具。", icon="INFO")
     if settings.needs_preview and not settings.preview_json:
         box.label(text="需先预览并确认选区。", icon="ERROR")
-    box.label(text="执行前会锁定/高亮当前范围。", icon="INFO")
+    box.label(text="执行时将复核预览和保护范围。" if baking else "执行前会锁定/高亮当前范围。", icon="INFO")
 
 
 def _draw_main(layout, context):

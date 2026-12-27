@@ -113,7 +113,7 @@ def _positions(obj, layer, scale, limit, normal_options=None):
     points = (vertices @ matrix[:3, :3].T + matrix[:3, 3]) * scale
     if not np.isfinite(points).all():
         raise ValueError(f"{obj.name}: non-finite world coordinates")
-    return points, triangles, _area_evidence(triangles, owners, vectors), normals
+    return points, triangles, _area_evidence(triangles, owners, vectors), normals, owners
 
 
 def _strict(a, b):
@@ -322,19 +322,39 @@ def _self_crossings(points, triangles):
     return _surface_crossings(points[triangles])
 
 
-def _closed(triangles):
-    """Each edge has opposite uses and each vertex has one cyclic face fan."""
+def _closure_failure(triangles, points=None, owners=None):
+    """Bounded witnesses on the actual tessellation, including internal diagonals.
+
+    Keep the edge and vertex-fan tests in order. A witness is diagnostic only:
+    do not fall back to the polygon outline if the triangle surface is invalid.
+    """
     if not len(triangles):
-        return False
+        return {"stage": "empty", "count": 0, "samples": []}
     pairs = triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
     ordered = np.sort(pairs, axis=1)
-    _, inverse, counts = np.unique(ordered, axis=0, return_inverse=True, return_counts=True)
-    if np.any(counts != 2) or np.any(pairs[:, 0] == pairs[:, 1]):
-        return False
-    orientation = np.where(pairs[:, 0] < pairs[:, 1], 1, -1)
+    unique, inverse, counts = np.unique(ordered, axis=0, return_inverse=True, return_counts=True)
     edge_ids = inverse.ravel()
-    if np.any(np.bincount(edge_ids, weights=orientation) != 0):
-        return False
+
+    def edge_failure(stage, bad):
+        samples = []
+        for key in bad[:8]:
+            indices = np.flatnonzero(edge_ids == key)[:8] // 3
+            vertices = unique[key]
+            row = dict(vertices=vertices.tolist(), uses=int(counts[key]), loop_triangles=indices.tolist())
+            if owners is not None:
+                row["faces"] = owners[indices].tolist()
+            if points is not None:
+                row["midpoint_mm"] = points[vertices].mean(axis=0).tolist()
+            samples.append(row)
+        return dict(stage=stage, count=len(bad), samples=samples)
+
+    bad = np.flatnonzero((counts != 2) | (unique[:, 0] == unique[:, 1]))
+    if len(bad):
+        return edge_failure("edge_incidence", bad)
+    orientation = np.where(pairs[:, 0] < pairs[:, 1], 1, -1)
+    bad = np.flatnonzero(np.bincount(edge_ids, weights=orientation) != 0)
+    if len(bad):
+        return edge_failure("edge_orientation", bad)
 
     # From a directed edge u->v, cross to its twin v->u, then take the
     # next edge u->w in that triangle. Each cycle stays at one vertex.
@@ -344,18 +364,34 @@ def _closed(triangles):
     opposite = twins[:, ::-1]
     successor[twins] = opposite + 1 - 3 * (opposite % 3 == 2)
     seen = bytearray(len(pairs))
-    fans = 0
+    starts = np.zeros(len(pairs), dtype=bool)
+    doubled = []
     for start in range(len(pairs)):
         if seen[start]:
             continue
-        fans += 1
+        starts[start] = True
         edge = start
         while not seen[edge]:
             seen[edge] = 1
             edge = successor[edge]
         if successor[successor[start]] == start:  # doubled back-to-back triangle
-            return False
-    return fans == len(np.unique(pairs[:, 0]))
+            doubled.append(int(pairs[start, 0]))
+    vertices, fan_counts = np.unique(pairs[starts, 0], return_counts=True)
+    bad = np.union1d(vertices[fan_counts > 1], np.asarray(doubled, dtype=vertices.dtype))
+    if len(bad):
+        samples = []
+        for vertex in bad[:8]:
+            row = dict(vertex=int(vertex), fans=int(fan_counts[np.searchsorted(vertices, vertex)]),
+                       doubled=int(vertex) in doubled)
+            if points is not None:
+                row["point_mm"] = points[vertex].tolist()
+            samples.append(row)
+        return dict(stage="vertex_fan", count=len(bad), samples=samples)
+    return None
+
+
+def _closed(triangles):
+    return _closure_failure(triangles) is None
 
 
 def _intervals(faces, origin, direction):
@@ -463,7 +499,7 @@ def run(params):
             raise ValueError(f"Expected mesh in the active view layer: {name}")
         records[name] = {}
         for layer in layers:
-            points, tris, areas, normals = _positions(obj, layer, scale, limit, normal_options)
+            points, tris, areas, normals, owners = _positions(obj, layer, scale, limit, normal_options)
             row = {"triangles": len(tris), "area_mm2": areas}
             if normals is not None:
                 row["corner_normals"] = normals
@@ -475,8 +511,11 @@ def run(params):
             selected = [ray for ray in rays if name in ray["objects"]]
             pending = [item for item in measured if item["object"] == name]
             if selected or pending:
-                closed = _closed(tris)
+                failure = _closure_failure(tris, points, owners)
+                closed = failure is None
                 row["closed_oriented_edges"] = closed
+                if failure:
+                    row["closure_failure"] = failure
             if pending:
                 answers = precision_inspect.measure(points, tris, closed, pending)
                 for item, answer in zip(pending, answers):

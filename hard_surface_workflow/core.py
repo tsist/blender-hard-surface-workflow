@@ -325,9 +325,18 @@ def execute(obj, tool, selector, params=None, repeat=1, protect=None, allow_expa
     params = {} if params is None else params
     if not isinstance(params, dict):
         raise ValueError('params must be an object')
+    if tool == 'native.bake_edge':
+        from . import bake_edges
+        if repeat != 1 or allow_expansion:
+            raise ValueError('Bake marks require one pass without expansion')
+        bake_edges.validate(obj, selector, params)
     selectors = [protect] if isinstance(protect, dict) else protect
     if selectors is not None and not isinstance(selectors, (list, tuple)):
         raise ValueError('protect must supply a selector or a list of selectors')
+    if tool == 'native.bake_edge' and any(
+            not isinstance(s, dict) or not {'topology_sha256', 'region_sha256'} <= s.keys()
+            for s in selectors or []):
+        raise ValueError('Preview protected edges or faces and supply their commit_selector')
     if spec.get('context') == 'EXPLICIT_GUIDE_FRAME':
         if repeat != 1 or selectors or allow_expansion:
             raise ValueError('Named guide-frame maintenance requires a single operation')
@@ -340,10 +349,14 @@ def execute(obj, tool, selector, params=None, repeat=1, protect=None, allow_expa
     # A protected edge pins its own points. It never drives a slide.
     protections = [preview(obj, selection.operation_selector(None, s)) for s in selectors or []]
     for index, region in enumerate(protections):
+        if tool == 'native.bake_edge' and region['domain'] not in {'EDGE', 'FACE'}:
+            raise ValueError('Protect edges or faces explicitly, vertex protection does not protect edge attributes')
         if not region['indices']:
             raise ValueError(f'Stale or empty protection selector at protect[{index}]; recheck before editing')
     effective = {key: field['default'] for key, field in spec['parameters'].items() if 'default' in field}
     effective.update(params)
+    if tool == 'native.bake_edge' and 'width_mm' not in params:
+        effective['width_mm'] = 0.0
     if tool == 'native.bevel' and 'affect' not in params:
         effective['affect'] = 'VERTICES' if selected['domain'] == 'VERT' else 'EDGES'
     start = time.perf_counter()
@@ -424,7 +437,12 @@ def execute(obj, tool, selector, params=None, repeat=1, protect=None, allow_expa
             domains = {bmesh.types.BMVert: 'verts', bmesh.types.BMEdge: 'edges', bmesh.types.BMFace: 'faces'}
             history = [(domains[type(el)], el.index) for el in bm.select_history if el.select]
         _mode('OBJECT')
-        _commit(obj, source, stage, coords_only, history)
+        if tool == 'native.bake_edge':
+            if moved or start_counts != end_counts or final_hash != selected['topology_sha256']:
+                raise ValueError('Bake marks must not change geometry')
+            bake_edges.commit(obj, source, stage, results[0]['after_sha256'])
+        else:
+            _commit(obj, source, stage, coords_only, history)
     if tool == 'native.loop_cut_slide':
         results[0]['output_selector'] = {
             'kind': 'indices', 'domain': 'EDGE', 'indices': results[0]['cut_edges'],

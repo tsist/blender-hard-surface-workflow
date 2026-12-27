@@ -80,14 +80,14 @@ _ACTIONS = {
     "boolean_consumers": ("Find every Boolean consumer of this cutter", [], []),
     "boolean_rebind": ("Rebind a single existing Boolean layer in place", ["name", "cutter", "expected_cutter"],
                        ["expected_index"]),
-    "boolean_batch": ("Add one cutter to explicit targets", ["name", "cutter", "operation"], ["targets"]),
+    "boolean_batch": ("Add one cutter to explicit targets", ["name", "cutter", "operation"], ["targets", "use_self"]),
     "boolean_slice": ("Make independent Difference and Intersect copies", ["cutter", "difference_name", "intersection_name"],
-                      ["collection", "name"]),
+                      ["collection", "name", "use_self"]),
     "array_linear": ("Add a live constant-offset array", ["name", "count", "offset"], ["merge_threshold"]),
     "array_radial": ("Add a live Array and local-axis rotation pivot", ["name", "count", "axis", "pivot"],
                      ["angle", "collection", "controller_name", "merge_threshold", "use_merge_vertices_cap"]),
     "revolve": ("Revolve a profile with a live Screw modifier", ["name", "axis", "steps"],
-                ["angle", "screw_offset", "merge_threshold"]),
+                ["angle", "screw_offset", "merge_threshold", "use_normal_flip"]),
 }
 
 
@@ -438,10 +438,12 @@ def _existing(obj, params, kind=None):
     return modifier
 
 
-def _boolean_values(cutter, operation):
+def _boolean_values(cutter, operation, use_self=False):
     if not isinstance(operation, str) or operation not in OPERATIONS:
         raise ValueError(f"Unknown Boolean operation: {operation!r}")
-    return {"object": cutter, "operation": operation, "solver": "EXACT"}
+    if type(use_self) is not bool:
+        raise ValueError("use_self must be a boolean")
+    return {"object": cutter, "operation": operation, "solver": "EXACT", "use_self": use_self}
 
 
 def _validate_weight_attribute(obj, modifier, settings):
@@ -465,14 +467,36 @@ def _validate_weight_attribute(obj, modifier, settings):
 def _modifier_result(obj, modifier, settings):
     result = {"modifier": _snapshot(modifier)}
     if modifier.type == "BEVEL":
+        amount = "width_pct" if modifier.offset_type == "PERCENT" else "width"
+        result["bevel_amount"] = {
+            "offset_type": modifier.offset_type, "field": amount, "value": getattr(modifier, amount),
+            "unit": "percent" if amount == "width_pct" else "local_bu",
+        }
         warning = _validate_weight_attribute(obj, modifier, settings)
         if warning:
             result["warning"] = warning
     return result
 
 
+def _bevel_units(values, current=None):
+    # width and width_pct alias one Blender float. Preserve the ability to
+    # replay a complete, identical RNA snapshot, but never let key order win.
+    mode = values.get("offset_type", current or "OFFSET")
+    if "width" in values and "width_pct" in values:
+        if values["width"] != values["width_pct"]:
+            raise ValueError("BEVEL.width and width_pct share a value; give only the active field")
+        del values["width" if mode == "PERCENT" else "width_pct"]
+    active, other = ("width_pct", "width") if mode == "PERCENT" else ("width", "width_pct")
+    if other in values:
+        raise ValueError(f"BEVEL {mode} needs {active}, not {other}")
+    if current and (mode == "PERCENT") != (current == "PERCENT") and active not in values:
+        raise ValueError(f"Changing BEVEL units requires an explicit {active}")
+
+
 def _stack_add(obj, p, undo):
     values = _settings(obj, p["type"], p["settings"])
+    if p["type"] == "BEVEL":
+        _bevel_units(values)
     if p["type"] == "BOOLEAN" and values.get("object") is None:
         raise ValueError("An object operand is required for a new Boolean")
     modifier = _append(obj, p["name"], p["type"], values, undo)
@@ -482,6 +506,8 @@ def _stack_add(obj, p, undo):
 def _stack_update(obj, p, undo):
     modifier = _existing(obj, p)
     settings = _settings(obj, modifier.type, p["settings"])
+    if modifier.type == "BEVEL":
+        _bevel_units(settings, modifier.offset_type)
     if not settings:
         raise ValueError("Give at least one modifier parameter")
     if modifier.type == "BOOLEAN" and "object" in settings:
@@ -576,7 +602,7 @@ def _boolean_batch(obj, p, undo):
         raise ValueError("targets must identify distinct meshes, including the primary object")
     targets = [_local_mesh(_object(name, {"MESH"}), True) for name in names]
     cutter = _object(p["cutter"], {"MESH"})
-    values = _boolean_values(cutter, p["operation"])
+    values = _boolean_values(cutter, p["operation"], p.get("use_self", False))
     name = _require_name(p["name"], "Modifier name")
     for target in targets:
         _check_reference(target, cutter)
@@ -634,11 +660,12 @@ def _boolean_slice(obj, p, undo):
         raise ValueError("Slice output names must be new and distinct")
     if obj.modifiers.get(name) is not None:
         raise ValueError(f"Modifier name already exists on source {obj.name!r}: {name!r}")
-    _budget_append(obj, name, "BOOLEAN", _boolean_values(cutter, "DIFFERENCE"))
+    use_self = p.get("use_self", False)
+    _budget_append(obj, name, "BOOLEAN", _boolean_values(cutter, "DIFFERENCE", use_self))
     results = []
     for output, operation in ((difference, "DIFFERENCE"), (intersection, "INTERSECT")):
         clone = _copy_mesh_object(obj, output, collection, undo)
-        branch = _append(clone, name, "BOOLEAN", _boolean_values(cutter, operation), undo)
+        branch = _append(clone, name, "BOOLEAN", _boolean_values(cutter, operation, use_self), undo)
         results.append({"object": clone.name, "mesh": clone.data.name, "modifier": _snapshot(branch)})
     return {"source": obj.name, "cutter": cutter.name, "outputs": results}
 
@@ -709,7 +736,8 @@ def _revolve(obj, p, undo):
     axis, angle = _axis_angle(p, tau)
     return _make_preset(obj, "SCREW", p["name"], {
         "axis": axis, "angle": angle, "steps": p["steps"], "render_steps": p["steps"],
-        "screw_offset": p.get("screw_offset", 0.0), **_merge_settings(p)}, undo)
+        "screw_offset": p.get("screw_offset", 0.0), "use_normal_flip": p.get("use_normal_flip", False),
+        **_merge_settings(p)}, undo)
 
 
 _IMPLEMENTATIONS = {

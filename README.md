@@ -1,28 +1,38 @@
 # Hard Surface Workflow
 
-Hard Surface Workflow is an editable mesh and modifier-stack extension for Blender. Version **0.3.13** preserves ordered picks across position edits and checks the target and selection again before applying dialog edits. Modifier dialogs submit only changed fields. The extension protects shared cutters, drawing data and reference collections, checks automatic bridge and loft budgets, and rejects Grid Fill when Blender finishes without changing topology.
+Hard Surface Workflow is an editable mesh and modifier-stack extension for Blender. Version **0.3.14** adds editable edge marks and independent material-slot masks for normal-map bevels. It preserves ordered picks across position edits and checks the target and selection again before applying dialog edits. Modifier dialogs submit only changed fields. The extension protects shared cutters, drawing data and reference collections, checks automatic bridge and loft budgets, and rejects Grid Fill when Blender finishes without changing topology.
 
 Tested on **Windows Blender 5.3.0**, build `02f0899d78e3`. A successful save confirms the edit was recorded. Inspect the result from several angles before continuing. If native spacing cancels on a closed loop, try an open chain or use LoopTools Space. For radial arrays, mesh tools use degrees and include the endpoint of a partial arc. The modifier preset uses radians divided by count. Changing count alone keeps the pivot's existing angular step.
+
+## Selected edges and material handoff
+
+[Modeling skill](skills/blender-hard-surface-modeling/SKILL.md) · [Mark and revise edges](skills/blender-hard-surface-modeling/references/bake-edges.md) · [Bake in Surface Workflow](https://github.com/tsist/blender-material-workflow/blob/main/skills/blender-material-authoring/references/edge-handoff.md)
+
+Use real geometry for silhouettes, holes, clearances and moving parts. For a small reflected highlight, mark a supported edge on a separate copy of the final mesh, set its width per side in millimeters and protect the edges that must remain sharp. Check both sides of shared vertices before changing a slot mask. Recheck the selected edges after a geometry or UV revision. Marking alone changes neither geometry nor shading.
+
+Use [blenderctl 1.0.5](https://github.com/tsist/blenderctl/blob/main/docs/HARD_SURFACE.md) for modeling commands. Use the standalone [Surface Workflow 0.11.0](https://github.com/tsist/blender-material-workflow) launcher for inspection and baking. Keep the original white model, marked copy and material author file separate.
 
 ## Build and install
 
 The public repository contains the project-authored extension source. The build uses a separately supplied, qualified dependency bundle containing the pinned LoopTools, EdgeFlow and Edit Mesh Tools members. The 17 dependency members from the previously qualified 0.3.1 package are byte-identical and can be reused.
 
 ```sh
-python build.py --dependency-bundle /path/to/qualified-hard-surface-package.zip --output hard_surface_workflow-0.3.13.zip
+python build.py --dependency-bundle /path/to/qualified-hard-surface-package.zip --output hard_surface_workflow-0.3.14.zip
 ```
 
 The builder verifies every dependency member against `dependencies.json` and preserves the upstream notices. Install the resulting ZIP through **Preferences → Extensions → Install from Disk**.
 
 ## Agent handoff
 
-Use the [companion CLI source with 0.3.13 support](https://github.com/tsist/blenderctl/blob/main/docs/HARD_SURFACE.md) and its pinned package installer. The CLI and the Blender extensions directory have separate installations. For an edit, use the current file digest and the complete `flow_selection.commit_selector`. Refresh it after changing the mesh. In a long batch, progress records describe in-memory work. Start the next segment only from a verified saved candidate.
+Use the [companion CLI source with 0.3.14 support](https://github.com/tsist/blenderctl/blob/main/docs/HARD_SURFACE.md) and its pinned package installer. The CLI and the Blender extensions directory have separate installations. For an edit, use the current file digest and the complete `flow_selection.commit_selector`. Refresh it after changing the mesh. In a long batch, progress records describe in-memory work. Start the next segment only from a verified saved candidate.
 
 Run the archive handoff tests in a disposable background process. They cover pick order, shared data, stale edits and the Grid Fill no-change guard.
 
 ```sh
-blender --background --factory-startup --offline-mode --disable-autoexec --python-exit-code 1 --python tests/test_agent_handoff.py -- hard_surface_workflow-0.3.13.zip
+blender --background --factory-startup --offline-mode --disable-autoexec --python-exit-code 1 --python tests/test_agent_handoff.py -- hard_surface_workflow-0.3.14.zip
 ```
+
+The same command with `tests/bake_panel.py`, `tests/bake_overlay_guard.py` or `tests/bake_slot_mask.py` checks marking and reselection, overlay invalidation, or isolation of slot weights across shared vertices. Run one script per background process.
 
 ## Reference-based modeling
 
@@ -41,12 +51,12 @@ Public workflow references include Loop Cut Pro 1.5 for click placement and mult
 Run the synthetic loop-cut regression with the built extension archive. It covers signed placement, geometry and UV continuity, atomic rejection and reopening the candidate in a second Blender process.
 
 ```sh
-blender --background --factory-startup --python-exit-code 1 --python tests/test_loop_cut.py -- hard_surface_workflow-0.3.13.zip
+blender --background --factory-startup --python-exit-code 1 --python tests/test_loop_cut.py -- hard_surface_workflow-0.3.14.zip
 ```
 
 ## Linux headless installation check
 
-Run `bash tests/linux-smoke.sh /absolute/blender /absolute/hard_surface_workflow-0.3.13.zip` with a qualified archive built from this checkout. The test installs the ZIP in a temporary profile, checks its version against the source manifest, cold-loads the registered add-on, splits a quad, and independently reopens its topology. For signed cuts and UV continuity, run the separate loop-cut regression above. Neither test qualifies the interactive viewport or external CLI.
+Run `bash tests/linux-smoke.sh /absolute/blender /absolute/hard_surface_workflow-0.3.14.zip` with a qualified archive built from this checkout. The test installs the ZIP in a temporary profile, checks its version against the source manifest, cold-loads the registered add-on, splits a quad, and independently reopens its topology. For signed cuts and UV continuity, run the separate loop-cut regression above. Neither test qualifies the interactive viewport or external CLI.
 
 ## Surface sweep
 

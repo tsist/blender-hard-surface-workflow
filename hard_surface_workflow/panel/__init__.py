@@ -14,13 +14,14 @@ def register(*, include_panels=True):
     global _registered
     if _registered:
         return
-    from . import settings, operators, ui
+    from . import settings, operators, ui, bake_overlay
 
     settings.install()
     try:
         operators.register()
         try:
             ui.register(include_panels=include_panels)
+            bake_overlay.register()
         except Exception:
             ui.unregister()
             raise
@@ -34,8 +35,9 @@ def register(*, include_panels=True):
 def unregister():
     """Undo :func:`register` in reverse order; safe to call repeatedly."""
     global _registered
-    from . import settings, operators, ui
+    from . import settings, operators, ui, bake_overlay
 
+    bake_overlay.unregister()
     ui.unregister()
     operators.unregister()
     settings.uninstall()

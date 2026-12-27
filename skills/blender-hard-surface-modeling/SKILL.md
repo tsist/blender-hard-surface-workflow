@@ -1,6 +1,6 @@
 ---
 name: blender-hard-surface-modeling
-description: 在 Blender 中规划硬表面建模方案、按制造与装配逻辑拆分零件，并通过全四边控制笼或加权法线中模完成可编辑硬表面白模。接到工业产品、家电、工具、机械装备、载具或精确装配壳体的从零建模、外部候选重建与局部返修时使用。
+description: 在 Blender 中规划硬表面建模方案、按制造与装配逻辑拆分零件，并通过全四边控制笼或加权法线中模完成可编辑硬表面白模。接到工业产品、家电、工具、机械装备、载具或精确装配壳体的从零建模、外部候选重建与局部返修，以及为静态低模标记微倒角和保护边时使用。
 metadata:
   version: "1.2.0"
 ---
@@ -16,6 +16,12 @@ $ctl = './blenderctl.ps1'
 & $ctl discover --product hard-surface
 & $ctl model flow-tools
 ```
+
+## 静态低模的选边微倒角
+
+若只需调整某条棱的高光，先按[选边微倒角工作手册](handbook/bevel.md)核对剪影、孔壁和装配。使用 Hard Surface Workflow 0.3.14 的「烘焙倒角标记」，在独立副本里指定每侧宽度和保持锐利的边。标记不改变几何，也不会生成贴图。
+
+[面板标记与回选](references/bake-edges.md#面板交给-agent) · [用 blenderctl 1.0.5 提交](references/tool-workbench.md#首次写入一条倒角标记) · [检查端头收束](references/bake-edges.md#靠近锐边时让亮带收尖) · [换件后重新交接](references/bake-edges.md#agent-接手并交回)
 
 ## 从参考起形与按图返修
 
@@ -69,7 +75,7 @@ Hard Surface Workflow `0.3.7` 的 `surface_sweep` 使用 Windows Blender `5.3.0`
 }
 ```
 
-验收时冷开新副本，查 L0/L1/L2 实体叠加线框、双向条光和实剖尺寸。局改前后比较锁区外截面，包括管件内壁，并核对通孔及端口环面。此动作交付独立扫掠件，壳体切分、贴面切刀和放样起坯走各自工序。 [L2 成品评分](<work/audit/<batch>/>) · [独立冷开实剖](<work/audit/<batch>/>) · [公共 CLI 复跑](<work/audit/<batch>/>)
+验收时冷开新副本，查 L0/L1/L2 实体叠加线框、双向条光和实剖尺寸。局改前后比较锁区外截面，包括管件内壁，并核对通孔及端口环面。此动作交付独立扫掠件，壳体切分、贴面切刀和放样起坯走各自工序。
 
 ## 怎么做
 
@@ -158,8 +164,9 @@ Hard Surface Workflow `0.3.7` 的 `surface_sweep` 使用 Windows Blender `5.3.0`
 - [修改器栈规范](references/modifier-stacks.md) — 黄金修改器次序、倒角权重与防钳制、Solidify 内壁隔离、焊接与法线传递
 - [跨件装配与结构接口](references/assembly-and-interfaces.md) — 三类分缝与隐藏止口、间隙公差、活动副行程、卡扣/搭接/拔模与螺纹收口
 - [过程检查、改型与返修](references/inspection-and-rework.md) — 线框与条光自检、改型测试、锚点管理、双回退脚本用法与送审交接
+- [倒角标记、回选与改型交接](references/bake-edges.md) — 同宽边拆选、按槽预览、缩图保护、局部权重与材质交接
 - [硬表面工具速查](references/tool-workbench.md) — 原生工具与 Hard Surface Workflow 按工序速查、面流/多视角/几何审计入口
 - [来源、实证与归档索引](references/sources.md) — 教程库导航、定量实证依据与旧版资料归档位置
 - 精准回退脚本：`scripts/plan_step_rewind.py` · `scripts/plan_vertex_rewind.py`
 
-维护：唯一维护源是 `./.agents/skills/blender-hard-surface-modeling/`，改完运行 `tools/sync_skills.ps1` 更新双端镜像。
+独立仓库的技能入口位于 `skills/blender-hard-surface-modeling/SKILL.md`。复制整份技能目录以保留手册、引用和脚本。

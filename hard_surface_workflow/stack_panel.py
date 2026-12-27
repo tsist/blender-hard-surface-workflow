@@ -2,7 +2,7 @@
 
 from array import array
 import json
-from math import copysign, tau
+from math import copysign, pi, tau
 
 import bpy
 from bpy.props import BoolProperty, BoolVectorProperty, EnumProperty, FloatProperty, FloatVectorProperty
@@ -22,9 +22,22 @@ AXES = [(axis, axis, "") for axis in "XYZ"]
 CURVE_AXES = [(f"{sign}_{x}", f"{'+' if sign == 'POS' else '−'}{x}", "")
               for sign in ("POS", "NEG") for x in "XYZ"]
 BOOL_MODES = [("DIFFERENCE", "差集", ""), ("UNION", "并集", ""), ("INTERSECT", "交集", "")]
+_BEVEL_AMOUNTS = {
+    "OFFSET": ("沿面偏移", "原棱到新边的面内距离"),
+    "WIDTH": ("倒角宽度", "倒角两侧新边之间的直线距离"),
+    "DEPTH": ("垂直深度", "原棱到倒角平面的垂直距离"),
+    "PERCENT": ("邻边百分比", "沿相邻边退让的百分数，输入 10 表示 10%"),
+    "ABSOLUTE": ("沿邻边距离", "沿相邻边量取，斜交时与沿面偏移不同"),
+}
+_REVOLVE_LABEL = "整件回转（修改器）"
 _UI_FIELDS = {
-    "BEVEL": [("width", "distance", "宽度"), ("segments", "segments", "段数"),
-              ("limit_method", "limit_method", "限制方式"), ("affect", "affect", "影响元素"),
+    "BEVEL": [("offset_type", "offset_type", "宽度类型"),
+              ("width", "distance", "局部长度"), ("width_pct", "width_pct", "邻边百分比"),
+              ("segments", "segments", "段数"), ("profile", "profile", "轮廓"),
+              ("use_clamp_overlap", "use_clamp_overlap", "限制重叠"), ("loop_slide", "loop_slide", "环切滑移"),
+              ("harden_normals", "harden_normals", "硬化法线"),
+              ("limit_method", "limit_method", "限制方式"), ("angle_limit", "bevel_angle", "角度限制"),
+              ("affect", "affect", "影响元素"),
               ("edge_weight", "edge_weight", "边权重属性"),
               ("vertex_weight", "vertex_weight", "点权重属性"),
               ("vertex_group", "bevel_group", "顶点组"),
@@ -39,7 +52,12 @@ _UI_FIELDS = {
               ("constant_offset_displace", "vector", "局部偏移"),
               ("use_relative_offset", "relative", "相对偏移"),
               ("relative_offset_displace", "relative_vector", "相对偏移系数")],
-    "SCREW": [("axis", "axis", "轴向"), ("angle", "angle", "角度"), ("steps", "steps", "步数")],
+    "SCREW": [("axis", "axis", "轴向"), ("angle", "angle", "角度"),
+              ("steps", "steps", "视口步数"), ("render_steps", "render_steps", "渲染步数"),
+              ("screw_offset", "screw_offset", "每次轴向位移"),
+              ("use_normal_flip", "use_normal_flip", "翻转法线"),
+              ("use_merge_vertices", "merge_axis", "合并轴心顶点"),
+              ("merge_threshold", "axis_distance", "距轴阈值")],
     "WELD": [("merge_threshold", "positive_distance", "合并阈值"), ("mode", "weld_mode", "模式")],
     "WEIGHTED_NORMAL": [("weight", "weight", "权重"), ("keep_sharp", "flag", "保留锐边")],
     "SHRINKWRAP": [("target", "reference_name", "贴合表面"), ("offset", "distance", "偏移")],
@@ -65,6 +83,27 @@ _TRANSFER_DATA = {
 def _mesh_active(context):
     obj = context.object
     return obj is not None and obj.type == "MESH" and obj.mode == "OBJECT"
+
+
+def _dialog_target(context):
+    if not _mesh_active(context):
+        return ""
+    obj = context.object
+    return f"{obj.session_uid}/{obj.data.session_uid}"
+
+
+def _same_target(operator, context):
+    if operator.invoke_target and operator.invoke_target != _dialog_target(context):
+        operator.report({"ERROR"}, "活动物体或网格已变更，请重新打开参数面板")
+        return False
+    return True
+
+
+def _explicit_request(operator):
+    # Hidden RNA properties can also be supplied by Python. Only the window
+    # manager's read-only flags identify a dialog or its interactive redo.
+    options = operator.options
+    return not (options.is_invoke or options.is_repeat or options.is_repeat_last)
 
 
 def _call(operator, context, tool, params, message=None, *, hide_cutter_render=False):
@@ -94,13 +133,35 @@ class HSW_OT_stack_params(bpy.types.Operator):
     action: EnumProperty(items=[("ADD", "添加", ""), ("UPDATE", "Update", "")], options={"HIDDEN"})
     modifier_name: StringProperty(name="名称")
     modifier_type: EnumProperty(name="类型", items=NATIVE_ITEMS)
-    distance: FloatProperty(name="距离", default=0.01, subtype="DISTANCE", unit="LENGTH")
+    distance: FloatProperty(name="距离", default=0.01, subtype="DISTANCE", unit="LENGTH", precision=6,
+                            options={"SKIP_SAVE"})
+    offset_type: EnumProperty(name="宽度类型", options={"SKIP_SAVE"},
+                              items=[(key, title, tip) for key, (title, tip) in _BEVEL_AMOUNTS.items()])
+    width_pct: FloatProperty(name="邻边百分比", default=10, min=0, soft_max=100,
+                             subtype="PERCENTAGE", precision=3, options={"SKIP_SAVE"})
+    profile: FloatProperty(name="轮廓", default=0.5, min=0, max=1, options={"SKIP_SAVE"})
+    bevel_angle: FloatProperty(name="角度限制", default=pi / 6, min=0, max=pi,
+                               unit="ROTATION", subtype="ANGLE", options={"SKIP_SAVE"})
+    use_clamp_overlap: BoolProperty(name="限制重叠", default=True, options={"SKIP_SAVE"},
+                                   description="短边可能让同一修改器远处的倒角也变窄，请复看成形截面")
+    loop_slide: BoolProperty(name="环切滑移", default=True, options={"SKIP_SAVE"},
+                             description="在可行时沿邻接的未倒角边滑动，转角处对比开关后的宽度")
+    harden_normals: BoolProperty(name="硬化法线", default=False, options={"SKIP_SAVE"},
+                                description="调整倒角面的法线以衔接邻面，结果中可能增加锐边标记。复查后续依赖锐边或法线的工序")
     positive_distance: FloatProperty(name="阈值", default=0.001, min=0, subtype="DISTANCE", unit="LENGTH")
     offset: FloatProperty(name="偏移", default=-1, min=-1, max=1)
     angle: FloatProperty(name="角度", default=tau, unit="ROTATION", subtype="ANGLE")
     segments: IntProperty(name="段数", default=3, min=1, max=32)
     count: IntProperty(name="数量", default=3, min=1, max=1000)
     steps: IntProperty(name="步数", default=32, min=3, max=512)
+    render_steps: IntProperty(name="渲染步数", default=32, min=1, max=512, options={"SKIP_SAVE"})
+    screw_offset: FloatProperty(name="每次轴向位移", subtype="DISTANCE", unit="LENGTH", precision=6,
+                                options={"SKIP_SAVE"})
+    use_normal_flip: BoolProperty(name="翻转法线", default=False, options={"SKIP_SAVE"},
+                                  description="反转回转生成面的朝向。先查看面朝向，检查外壁、内孔和端面")
+    merge_axis: BoolProperty(name="合并轴心顶点", options={"SKIP_SAVE"})
+    axis_distance: FloatProperty(name="距轴阈值", default=0.00001, min=0, unit="LENGTH",
+                                 subtype="DISTANCE", precision=6, options={"SKIP_SAVE"})
     subdivision: IntProperty(name="细分级别", default=2, min=0, max=5)
     render_levels: IntProperty(name="渲染级别", default=2, min=0, max=5)
     flag: BoolProperty(name="启用", default=True)
@@ -128,6 +189,7 @@ class HSW_OT_stack_params(bpy.types.Operator):
     weight: IntProperty(name="权重", min=1, max=100, default=50)
     expected_index: IntProperty(options={"HIDDEN"}, default=-1)
     dialog_state: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    invoke_target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     ratio: FloatProperty(name="系数", min=0, max=1, default=0.5)
     limit_angle: FloatProperty(name="角度限制", min=0, max=tau, default=0.0873, unit="ROTATION", subtype="ANGLE")
     iterations: IntProperty(name="迭代次数", min=0, max=32, default=1)
@@ -150,6 +212,7 @@ class HSW_OT_stack_params(bpy.types.Operator):
         return json.loads(self.dialog_state)
 
     def invoke(self, context, event):
+        self.invoke_target = _dialog_target(context)
         if self.action == "UPDATE":
             mod = context.object.modifiers.get(self.modifier_name)
             if mod is None or mod.type not in _UI_FIELDS:
@@ -164,13 +227,45 @@ class HSW_OT_stack_params(bpy.types.Operator):
                 value = getattr(mod, rna)
                 if ui == "reference_name":
                     value = value.name if value else ""
-                setattr(self, ui, value)
+                # These two RNA names share ONE float. Never prefill the other
+                # unit with that float (12.5% must not become 12.5 metres).
+                inactive = mod.type == "BEVEL" and ui in {"distance", "width_pct"} and (
+                    (ui == "width_pct") != (mod.offset_type == "PERCENT"))
+                setattr(self, ui, 0.0 if inactive else value)
                 fields[ui] = (stack_tools._value(value), stack_tools._value(getattr(self, ui)))
+            if mod.type == "BEVEL":
+                fields["_profile_type"] = mod.profile_type
+            if mod.type == "SCREW":
+                fields["_axis_source"] = [mod.object.session_uid if mod.object else None, mod.use_object_screw_offset]
             self.dialog_state = json.dumps([[context.object.session_uid, mod.persistent_uid], fields])
         return context.window_manager.invoke_props_dialog(self)
 
-    def _fields(self):
+    def _setting(self, mod, ui, rna):
+        # EXEC_DEFAULT can update one field without first opening the dialog.
+        if mod and mod.type == self.modifier_type and not self.properties.is_property_set(ui):
+            return getattr(mod, rna)
+        return getattr(self, ui)
+
+    def _fields(self, mod=None):
         fields = _UI_FIELDS[self.modifier_type]
+        if self.modifier_type == "BEVEL":
+            mode = self._setting(mod, "offset_type", "offset_type")
+            hidden = {"distance" if mode == "PERCENT" else "width_pct"}
+            if self._setting(mod, "limit_method", "limit_method") != "ANGLE":
+                hidden.add("bevel_angle")
+            if mod and mod.type == "BEVEL" and mod.profile_type == "CUSTOM":
+                hidden.add("profile")
+            return [(rna, ui, _BEVEL_AMOUNTS[mode][0] if ui == "distance" else label)
+                    for rna, ui, label in fields if ui not in hidden]
+        if self.modifier_type == "SCREW":
+            hidden = set()
+            if self.action == "ADD":
+                hidden.add("render_steps")
+            if not self._setting(mod, "merge_axis", "use_merge_vertices"):
+                hidden.add("axis_distance")
+            if mod and mod.type == "SCREW" and mod.object and mod.use_object_screw_offset:
+                hidden.add("screw_offset")
+            return [field for field in fields if field[1] not in hidden]
         if self.modifier_type != "DECIMATE":
             return fields
         setting = {"COLLAPSE": "ratio", "DISSOLVE": "limit_angle", "UNSUBDIV": "iterations"}[self.decimate_mode]
@@ -184,7 +279,8 @@ class HSW_OT_stack_params(bpy.types.Operator):
         else:
             layout.label(text=self.modifier_name)
         _, initial = self._read_dialog()
-        for _, ui, label in self._fields():
+        mod = context.object.modifiers.get(self.modifier_name) if self.action == "UPDATE" else None
+        for _, ui, label in self._fields(mod):
             if (ui == "vector" and not self.constant) or (ui == "relative_vector" and not self.relative):
                 continue
             if ui in {"edge_weight", "vertex_weight"} and (
@@ -201,8 +297,26 @@ class HSW_OT_stack_params(bpy.types.Operator):
                 layout.prop_search(self, ui, context.object.data, "attributes", text=label)
             else:
                 layout.prop(self, ui, text=label)
-            if ui in initial and initial[ui][0] != initial[ui][1]:
+            if ui == "offset_type":
+                layout.label(text=_BEVEL_AMOUNTS[self.offset_type][1], icon="INFO")
+            if (initial and self.modifier_type == "BEVEL" and ui in {"distance", "width_pct"} and
+                    (initial["offset_type"][0] == "PERCENT") != (self.offset_type == "PERCENT")):
+                layout.label(text="单位已改变，请输入新的量值。", icon="INFO")
+            elif ui in initial and initial[ui][0] != initial[ui][1]:
                 layout.label(text=f"{label}原值为 {initial[ui][0]}，未调整时保留原值", icon="INFO")
+        if self.modifier_type == "BEVEL":
+            if mod and mod.type == "BEVEL" and mod.profile_type == "CUSTOM":
+                layout.label(text="自定义轮廓请在修改器属性中编辑。", icon="INFO")
+            if self.offset_type != "PERCENT":
+                layout.label(text="长度按物体局部空间计算。", icon="INFO")
+        if self.modifier_type == "SCREW":
+            if mod and mod.type == "SCREW" and mod.object and mod.use_object_screw_offset:
+                layout.label(text="位移由轴物体决定。", icon="INFO")
+            if self.action == "ADD":
+                layout.label(text="添加时渲染步数跟随视口步数。", icon="INFO")
+            layout.label(text="检查面朝向，闭合也可能朝内。", icon="INFO")
+            if self.merge_axis and self.screw_offset:
+                layout.label(text="轴移通常阻止合并，极小值请查轴心。", icon="INFO")
         if self.modifier_type == "SOLIDIFY":
             from .dimensions import local_scale_report
             if local_scale_report(context.object)["nonuniform"]:
@@ -215,15 +329,43 @@ class HSW_OT_stack_params(bpy.types.Operator):
             layout.prop(self, "transfer_data")
 
     def execute(self, context):
+        if not _same_target(self, context):
+            return {"CANCELLED"}
         kind = self.modifier_type
         values = {}
         owner, initial = self._read_dialog()
+        mod = context.object.modifiers.get(self.modifier_name) if self.action == "UPDATE" else None
         if initial:
-            mod = context.object.modifiers.get(self.modifier_name)
             if not mod or mod.type != kind or owner != [context.object.session_uid, mod.persistent_uid]:
                 self.report({"ERROR"}, "活动物体或修改器已变更，请重新打开参数面板")
                 return {"CANCELLED"}
-        for rna, ui, _ in self._fields():
+            if kind in {"BEVEL", "SCREW"}:
+                stale = any(ui not in initial or stack_tools._value(getattr(mod, rna)) != initial[ui][0]
+                            for rna, ui, _ in _UI_FIELDS[kind])
+                if kind == "BEVEL":
+                    stale |= mod.profile_type != initial.get("_profile_type")
+                else:
+                    stale |= [mod.object.session_uid if mod.object else None,
+                              mod.use_object_screw_offset] != initial.get("_axis_source")
+                if stale:
+                    self.report({"ERROR"}, "修改器参数已变更，请重新打开参数面板")
+                    return {"CANCELLED"}
+        fields = self._fields(mod)
+        if kind in {"BEVEL", "SCREW"} and not initial and _explicit_request(self):
+            # Interactive dialogs retain hidden values while switching modes.
+            # An explicit EXEC request must not silently apply a subset.
+            active = {ui for _, ui, _ in fields}
+            if kind == "SCREW" and self.action == "ADD":
+                active.add("render_steps")
+            for _, ui, _ in _UI_FIELDS[kind]:
+                if ui in active or not self.properties.is_property_set(ui):
+                    continue
+                if ui in {"distance", "width_pct"}:
+                    self.report({"ERROR"}, "百分比使用 width_pct，局部长度使用 distance，请仅传当前量值")
+                else:
+                    self.report({"ERROR"}, f"当前模式不能设置 {ui}，请检查限制方式、轮廓或轴心设置")
+                return {"CANCELLED"}
+        for rna, ui, _ in fields:
             if self.action == "UPDATE" and not self.properties.is_property_set(ui):
                 continue
             value = getattr(self, ui)
@@ -246,11 +388,15 @@ class HSW_OT_stack_params(bpy.types.Operator):
             if ui in {"axes", "vector", "relative_vector"}:
                 value = list(value)
             values[rna] = value
+        if kind == "BEVEL" and mod and mod.type == kind:
+            percent = values.get("offset_type", mod.offset_type) == "PERCENT"
+            if percent != (mod.offset_type == "PERCENT") and not values.get("width_pct" if percent else "width"):
+                self.report({"ERROR"}, "百分比和长度不能直接换算，请输入新的正量值")
+                return {"CANCELLED"}
         if initial and not values:
             self.report({"INFO"}, "没有修改参数")
             return {"CANCELLED"}
         if kind == "ARRAY":
-            mod = context.object.modifiers.get(self.modifier_name) if self.action == "UPDATE" else None
             for switch, vector in (("use_constant_offset", "constant_offset_displace"),
                                    ("use_relative_offset", "relative_offset_displace")):
                 enabled = values.get(switch, getattr(mod, switch, False))
@@ -262,7 +408,7 @@ class HSW_OT_stack_params(bpy.types.Operator):
                         return {"CANCELLED"}
                     del values[vector]
         if kind == "SCREW" and self.action == "ADD":
-            values["render_steps"] = values["steps"]
+            values["render_steps"] = self.render_steps if self.properties.is_property_set("render_steps") else values["steps"]
         if kind == "DATA_TRANSFER" and self.action == "ADD":
             data, flags, transfer = _TRANSFER_DATA[self.transfer_data]
             values.update({f"use_{data}_data": True, f"data_types_{flags}": [transfer], f"{data}_mapping": "TOPOLOGY",
@@ -292,6 +438,8 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
     modifier_name: StringProperty(name="修改器", default="Hard Surface Boolean")
     operation: EnumProperty(name="布尔运算", items=BOOL_MODES, default="DIFFERENCE")
     use_selection: BoolProperty(name="使用所选目标网格", default=False)
+    use_self: BoolProperty(name="处理自相交", default=False, options={"SKIP_SAVE"},
+                           description="同一切刀内的料体彼此穿过时启用。计算较慢，完成后仍需检查内腔和壁厚")
     hide_cutter_render: BoolProperty(name="切刀不参与渲染", default=False)
     difference_name: StringProperty(name="差集副本名称")
     intersection_name: StringProperty(name="交集副本名称")
@@ -337,6 +485,8 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
             layout.prop(self, "difference_name")
             layout.prop(self, "intersection_name")
             layout.prop_search(self, "collection_name", bpy.data, "collections")
+        if self.action in {"BATCH", "SLICE"}:
+            layout.prop(self, "use_self")
         layout.prop(self, "hide_cutter_render")
 
     def _cut(self, context, tool, params, message=None):
@@ -364,6 +514,7 @@ class HSW_OT_stack_boolean(bpy.types.Operator):
             if self.expected_index >= 0:
                 params["expected_index"] = self.expected_index
             return self._cut(context, "boolean_rebind", params)
+        params["use_self"] = self.use_self
         if self.action == "SLICE":
             params.update(difference_name=self.difference_name, intersection_name=self.intersection_name)
             if self.collection_name:
@@ -390,8 +541,10 @@ class HSW_OT_stack_preset(bpy.types.Operator):
     bl_label = "阵列与回转"
     bl_options = {"REGISTER", "UNDO"}
 
+    invoke_target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     tool: EnumProperty(items=[("array_linear", "线性阵列", ""), ("array_radial", "环形阵列", ""),
-                             ("revolve", "截面回转", "")], options={"HIDDEN"})
+                             ("revolve", _REVOLVE_LABEL, "让整个截面物体绕局部轴生成可编辑的螺旋修改器")],
+                       options={"HIDDEN"})
     modifier_name: StringProperty(name="名称")
     count: IntProperty(name="数量", min=2, max=1000, default=4)
     vector: FloatVectorProperty(name="局部坐标", size=3, default=(0, 0, 0),
@@ -399,6 +552,14 @@ class HSW_OT_stack_preset(bpy.types.Operator):
     axis: EnumProperty(name="轴向", items=AXES, default="Z")
     angle: FloatProperty(name="角度", default=tau, unit="ROTATION", subtype="ANGLE")
     steps: IntProperty(name="步数", min=3, max=512, default=32)
+    screw_offset: FloatProperty(name="轴向位移", unit="LENGTH", subtype="DISTANCE", precision=6,
+                                options={"SKIP_SAVE"}, description="沿局部轴移动的总距离，平面回转填零")
+    use_normal_flip: BoolProperty(name="翻转法线", default=False, options={"SKIP_SAVE"},
+                                  description="反转回转生成面的朝向。先查看面朝向，检查外壁、内孔和端面")
+    merge_axis: BoolProperty(name="合并轴心顶点", options={"SKIP_SAVE"},
+                             description="仅合并距轴阈值内的顶点，空心剖面注意保留内孔")
+    axis_distance: FloatProperty(name="距轴阈值", default=0.00001, min=0,
+                                 unit="LENGTH", subtype="DISTANCE", precision=6, options={"SKIP_SAVE"})
     merge_neighbors: BoolProperty(name="合并相邻副本", default=False,
                                   description="按局部距离合并相邻扇区的边界点。独立零件请关闭")
     merge_threshold: FloatProperty(name="合并距离", default=0.00001, min=0.000001, unit="LENGTH",
@@ -411,9 +572,10 @@ class HSW_OT_stack_preset(bpy.types.Operator):
         return _mesh_active(context)
 
     def invoke(self, context, event):
+        self.invoke_target = _dialog_target(context)
         if not self.modifier_name:
             self.modifier_name = dict(array_linear="线性阵列", array_radial="环形阵列",
-                                      revolve="截面回转")[self.tool]
+                                      revolve="整件回转")[self.tool]
         if self.tool == "array_linear":
             self.vector = (1, 0, 0)
         return context.window_manager.invoke_props_dialog(self)
@@ -437,8 +599,20 @@ class HSW_OT_stack_preset(bpy.types.Operator):
                     layout.label(text="非整圈仅合并相邻副本", icon="INFO")
         if self.tool == "revolve":
             layout.prop(self, "steps")
+            layout.prop(self, "screw_offset")
+            layout.prop(self, "use_normal_flip")
+            layout.label(text="整个物体绕局部原点回转。", icon="INFO")
+            layout.label(text="检查面朝向，闭合也可能朝内。", icon="INFO")
+            if self.screw_offset:
+                layout.label(text="有轴向位移时本预设关闭轴心合并。", icon="INFO")
+            else:
+                layout.prop(self, "merge_axis")
+                if self.merge_axis:
+                    layout.prop(self, "axis_distance")
 
     def execute(self, context):
+        if not _same_target(self, context):
+            return {"CANCELLED"}
         params = {"name": self.modifier_name}
         if self.tool == "array_linear":
             params.update(count=self.count, offset=list(self.vector))
@@ -451,7 +625,23 @@ class HSW_OT_stack_preset(bpy.types.Operator):
                 if abs(angle) == tau and self.use_merge_vertices_cap:
                     params["use_merge_vertices_cap"] = True
         else:
+            if _explicit_request(self):
+                if self.screw_offset and self.merge_axis:
+                    self.report({"ERROR"}, "有轴向位移时不能合并轴心")
+                    return {"CANCELLED"}
+                if not self.merge_axis and self.properties.is_property_set("axis_distance"):
+                    self.report({"ERROR"}, "先启用 merge_axis 再指定 axis_distance")
+                    return {"CANCELLED"}
             params.update(axis=self.axis, angle=_preset_angle(self.angle), steps=self.steps)
+            if self.use_normal_flip:
+                params["use_normal_flip"] = True
+            if self.screw_offset:
+                params["screw_offset"] = self.screw_offset
+            elif self.merge_axis:
+                if self.axis_distance <= 0:
+                    self.report({"ERROR"}, "合并轴心时请输入正的距轴阈值")
+                    return {"CANCELLED"}
+                params["merge_threshold"] = self.axis_distance
         return _call(self, context, self.tool, params)
 
 
@@ -503,7 +693,7 @@ class VIEW3D_PT_hard_surface_stack(bpy.types.Panel):
                               ("CONSUMERS", "查找引用当前切刀的修改器")):
             boolean.operator("hard_surface.stack_boolean", text=label).action = action
         array = layout.box()
-        for tool, label in (("array_linear", "线性阵列"), ("array_radial", "环形阵列"), ("revolve", "截面回转")):
+        for tool, label in (("array_linear", "线性阵列"), ("array_radial", "环形阵列"), ("revolve", _REVOLVE_LABEL)):
             array.operator("hard_surface.stack_preset", text=label).tool = tool
         for index, modifier in enumerate(context.object.modifiers):
             entry = layout.box()

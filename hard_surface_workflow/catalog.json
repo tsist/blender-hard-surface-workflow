@@ -1888,6 +1888,52 @@
       "tool": "mesh.snap_symmetry",
       "topology_changes": false
     },
+    "native.bake_edge": {
+      "context": "SINGLE_EDIT_MESH",
+      "coordinates_only": false,
+      "description": "仅交接选中边的意图，不生成几何或贴图。回选后重新预览。",
+      "domains": [
+        "EDGE"
+      ],
+      "effect": "attributes",
+      "label": "烘焙倒角标记",
+      "parameters": {
+        "create": {
+          "default": false,
+          "description": "首次建立标记",
+          "type": "boolean"
+        },
+        "expected_mark_sha256": {
+          "default": "",
+          "description": "预览时的标记摘要",
+          "required": true,
+          "type": "string"
+        },
+        "mode": {
+          "default": "SET",
+          "description": "操作",
+          "enum": [
+            "SET",
+            "HOLD_SHARP",
+            "CLEAR"
+          ],
+          "required": true,
+          "type": "string"
+        },
+        "width_mm": {
+          "default": 0.2,
+          "description": "每侧宽度（毫米）",
+          "max": 1000000.0,
+          "min": 0.0,
+          "type": "number"
+        }
+      },
+      "repeat": "只操作一次。改宽前重新预览。",
+      "selection_expansion": false,
+      "selection_expansion_conditions": "",
+      "tool": "native.bake_edge",
+      "topology_changes": false
+    },
     "native.bevel": {
       "context": "SINGLE_EDIT_MESH",
       "coordinates_only": false,
@@ -4261,7 +4307,8 @@
     "boolean_batch": {
       "label": "Add one cutter to explicit targets",
       "optional": [
-        "targets"
+        "targets",
+        "use_self"
       ],
       "read_only": false,
       "required": [
@@ -4311,7 +4358,8 @@
       "label": "Make independent Difference and Intersect copies",
       "optional": [
         "collection",
-        "name"
+        "name",
+        "use_self"
       ],
       "read_only": false,
       "required": [
@@ -5169,7 +5217,8 @@
       "optional": [
         "angle",
         "screw_offset",
-        "merge_threshold"
+        "merge_threshold",
+        "use_normal_flip"
       ],
       "read_only": false,
       "required": [
@@ -7933,5 +7982,5 @@
   "supported_blender": [
     "5.3.0"
   ],
-  "version": "0.3.13"
+  "version": "0.3.14"
 }

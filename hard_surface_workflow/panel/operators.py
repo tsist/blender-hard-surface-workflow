@@ -3,6 +3,7 @@
 import json
 import re
 import traceback
+from array import array
 
 import bmesh
 import bpy
@@ -396,7 +397,45 @@ def _object_identity(obj):
     }
 
 
-def _store_preview_for_object(settings, resolved, source, obj):
+def _bake_preview(settings, core, obj, resolved, *, info=None):
+    """Freeze the actual mark version and signed protected regions before selecting."""
+    from .. import bake_edges
+    if resolved["domain"] != "EDGE" or not resolved["indices"]:
+        raise ValueError("请先选出需要标记的边。")
+    if settings.use_protect:
+        raise ValueError("顶点组不保护边属性，请关闭顶点组保护并指定保护边或保护面。")
+    if settings.repeat != 1 or settings.allow_expansion:
+        raise ValueError("倒角标记只允许单次执行，请关闭扩大选区并将重复次数设为 1。")
+    params = state.collect_params(settings, state.BAKE_EDGE)
+    if params["mode"] == "SET" and not params["width_mm"] > 0:
+        raise ValueError("指定宽度必须大于零毫米。")
+    if info is None:
+        info = bake_edges.summary(obj)
+    if not info["created"] and params["mode"] == "CLEAR":
+        raise ValueError("当前网格没有可清除的倒角标记。")
+    if bool(params["create"]) == bool(info["created"]):
+        raise ValueError("已有标记层，请取消首次创建。" if info["created"] else "尚无标记层，请勾选首次创建。")
+    protections, blocked = [], set()
+    for domain, text in (("EDGE", settings.bake_protect_edges), ("FACE", settings.bake_protect_faces)):
+        if not text.strip():
+            continue
+        lock = core.preview(obj, {"kind": "indices", "domain": domain, "indices": _parse_indices(text)})
+        protections.append(state.explicit_selector(lock))
+        if domain == "EDGE":
+            blocked.update(lock["indices"])
+        else:
+            bm = bmesh.from_edit_mesh(obj.data)
+            blocked.update(e.index for i in lock["indices"] for e in bm.faces[i].edges)
+    conflicts = sorted(blocked.intersection(resolved["indices"]))
+    if conflicts:
+        raise ValueError("选区包含受保护的边 {}，请调整范围。".format(state.format_indices(conflicts)))
+    current, changes = bake_edges.selection_summary(obj, resolved, info, params=params)
+    return {"mark_sha256": info["mark_sha256"], "set_count": info["set_count"],
+            "hold_count": info["hold_count"], "protect": protections, "protected_count": len(blocked),
+            "selection": current, "changes": changes}
+
+
+def _store_preview_for_object(settings, resolved, source, obj, bake_preview=None):
     identity = _object_identity(obj)
     return state.store_preview(
         settings,
@@ -406,6 +445,7 @@ def _store_preview_for_object(settings, resolved, source, obj):
         object_uid=identity["object_uid"],
         mesh_name=identity["mesh_name"],
         mesh_uid=identity["mesh_uid"],
+        bake_preview=bake_preview,
     )
 
 
@@ -439,6 +479,9 @@ def _locked_selection(context, core, obj, settings):
     if had_preview and cached is None:
         state.invalidate_preview(settings, None, require_preview=True)
         raise ValueError("选区预览缓存无效，已取消执行；请重新预览选区。")
+    if settings.tool == state.BAKE_EDGE and not (cached and isinstance(cached.get("bake_preview"), dict)):
+        state.invalidate_preview(settings, require_preview=True)
+        raise ValueError("写入倒角标记之前，请先预览并高亮选区。")
     # Reject drift before entering Edit Mode or refreshing the selected region.
     if cached is not None and "region_sha256" in cached and (
             not cached.get("execution_sha256")
@@ -467,6 +510,11 @@ def _locked_selection(context, core, obj, settings):
                 fresh = _validate_resolved(core.preview(obj, source))
                 if core.selection.operation_selector(settings.tool, state.explicit_selector(fresh)) != explicit:
                     raise ValueError("实际选区、顶点组、坐标范围或路径取样已变化")
+            if settings.tool == state.BAKE_EDGE:
+                if _bake_preview(settings, core, obj, cached) != cached["bake_preview"]:
+                    raise ValueError("倒角标记或保护范围已变化。")
+                # Never re-sign a stale preview or replay a different selection.
+                return explicit, cached
         except Exception as exc:
             state.invalidate_preview(settings, None, require_preview=True)
             raise ValueError(
@@ -790,13 +838,22 @@ class HSW_OT_preview_selection(bpy.types.Operator):
             if self.source and target != context.active_object:
                 raise ValueError("快捷选取要求活动网格与面板目标一致。")
             core.edit_scope.require_owner(target)
+            if settings.tool == state.BAKE_EDGE:
+                from .. import bake_edges
+                bake_edges.require_static(target)
             _store_object_context(settings, context, target)
             _ensure_edit_target(context, target)
             selector = _build_selector(context, settings, target, self.source)
-            resolved = _preview_then_select(context, core, target, selector)
+            bake = None
+            if settings.tool == state.BAKE_EDGE:
+                resolved = _validate_resolved(core.preview(target, selector))
+                bake = _bake_preview(settings, core, target, resolved)
+                core.selection.apply(target, resolved)
+            else:
+                resolved = _preview_then_select(context, core, target, selector)
             if self.source and settings.selector_source != self.source:
                 settings.selector_source = self.source
-            stored = _store_preview_for_object(settings, resolved, selector, target)
+            stored = _store_preview_for_object(settings, resolved, selector, target, bake)
             count = len(stored["indices"])
             if count:
                 message = "已选出 {}。".format(_selection_phrase(stored))
@@ -825,6 +882,495 @@ class HSW_OT_preview_selection(bpy.types.Operator):
                 self, settings, context,
                 "选区预览失败：{}: {}".format(type(exc).__name__, exc),
             )
+            return {"CANCELLED"}
+
+
+class HSW_OT_inspect_bake_triangles(bpy.types.Operator):
+    bl_idname = "hard_surface.inspect_bake_triangles"
+    bl_label = "硬表面：查看交接三角面"
+    bl_description = "只读原网格所有面，列出零面积三角面与面积相差悬殊的四边面。不会修改对角线或 UV"
+
+    @classmethod
+    def poll(cls, context):
+        settings = _settings(context)
+        return (context.mode == "OBJECT" and settings is not None
+                and settings.tool == state.BAKE_EDGE and _poll_target(context))
+
+    def execute(self, context):
+        from .. import bake_edges
+        settings = _settings(context)
+        try:
+            obj = _target_object(context, settings)
+            result = bake_edges.control_triangles(obj)
+            if not result["checked"]:
+                raise ValueError("未检查原网格，请确认有面并处于物体模式。{}".format(result["reason"]))
+            notes = []
+            for count, rows, label in (("zero_area_count", "first_zero_area", "零面积三角"),
+                                       ("thin_quad_count", "first_thin_quads", "一侧不足万分之一的四边面")):
+                if result[count]:
+                    faces = list(dict.fromkeys(str(r["face"]) for r in result[rows]))
+                    notes.append("{} {} 个，面号 {}{}".format(
+                        label, result[count], ",".join(faces), " 等" if result[count] > len(result[rows]) else ""))
+            msg = "{} 原网格共 {} 个三角面。".format(obj.name, result["triangles"])
+            msg += "。".join(notes) + "。" if notes else "未发现零面积三角或面积悬殊的四边面。"
+            msg += "另查修改器结果、UV 和切线。"
+            # A diagnostic is valid only for the geometry at the instant of
+            # this click. Scene.hsw_settings is persisted in saved .blends.
+            self.report({"WARNING" if notes else "INFO"}, msg)
+            if notes and not bpy.app.background:
+                def draw_notice(menu, _context):
+                    for line in notes:
+                        menu.layout.label(text=line, icon="ERROR")
+                    menu.layout.label(text="只查原网格。另查修改器结果、UV 和切线。")
+                context.window_manager.popup_menu(draw_notice, title=obj.name, icon="INFO")
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def _poll_bake_influence_edit(context):
+    settings = _settings(context)
+    return (context.mode == "EDIT_MESH" and len(context.objects_in_mode) == 1
+            and settings is not None and settings.tool == state.BAKE_EDGE
+            and _poll_target(context) and _target_object(context, settings) == context.edit_object)
+
+
+# Keep one explicit baseline outside the saved Scene settings. Loading a file
+# or unregistering releases it. Never cache a comparison across user edits.
+_revision = None
+
+
+@bpy.app.handlers.persistent
+def _clear_revision(*_args):
+    global _revision
+    _revision = None
+
+
+def _revision_for(obj):
+    if _revision is None:
+        raise ValueError("请先记录返修前状态。")
+    owner, mesh, before = _revision
+    if (obj.session_uid, obj.data.session_uid) != (owner, mesh):
+        raise ValueError(f"对照属于另一个网格（{before.object_name}）。请切回原网格或清除对照。")
+    return before
+
+
+class HSW_OT_bake_revision(bpy.types.Operator):
+    bl_idname = "hard_surface.bake_revision"
+    bl_label = "倒角返修对照"
+    bl_description = "在本次打开的文件中临时对照边标记和点权重。只提示相邻面，不能据此跳过贴图检查"
+    action: bpy.props.EnumProperty(items=[("CAPTURE", "记录返修前状态", ""),
+                                         ("COMPARE", "查看返修范围", ""),
+                                         ("CLEAR", "清除对照", "")], options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        settings = _settings(context)
+        return settings is not None and settings.tool == state.BAKE_EDGE
+
+    def execute(self, context):
+        global _revision
+        from .. import bake_revision
+        try:
+            if self.action == "CLEAR":
+                _clear_revision()
+                _redraw(context)
+                return {"FINISHED"}
+            obj = _target_object(context, _settings(context))
+            if self.action == "CAPTURE":
+                if _revision is not None:
+                    raise ValueError("请先清除已有对照，再记录新状态。")
+                _revision = (obj.session_uid, obj.data.session_uid, bake_revision.capture(obj))
+                self.report({"INFO"}, f"已临时记录 {obj.name} 的边标记和点权重。")
+                _redraw(context)
+                return {"FINISHED"}
+            result = bake_revision.compare(obj, _revision_for(obj))
+            if not result["changed_edges"] and not result["changed_vertices"]:
+                self.report({"INFO"}, f"{obj.name} 的边标记和有效点权重没有变化。")
+                return {"FINISHED"}
+            notes = []
+            for label, key in (("变化边", "changed_edges"), ("权重变化点", "changed_vertices"),
+                               ("相邻面", "faces"), ("相邻材质槽", "slots")):
+                ids = result[key]
+                sample = ", ".join(map(str, ids[:10])) + ("…" if len(ids) > 10 else "")
+                notes.append(f"{label} {len(ids)} 个  {sample}")
+            notes.append("仅列出可能受影响的相邻面，贴图仍需检查。")
+            self.report({"INFO"}, obj.name + "  " + "  ".join(notes))
+            if not bpy.app.background:
+                def draw_notice(menu, _context):
+                    for line in notes:
+                        menu.layout.label(text=line)
+                context.window_manager.popup_menu(draw_notice, title=obj.name, icon="INFO")
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class HSW_OT_reselect_bake_revision(bpy.types.Operator):
+    bl_idname = "hard_surface.reselect_bake_revision"
+    bl_label = "回选倒角返修范围"
+    bl_description = "按当前对照重新计算并替换编辑选区。包含隐藏元素时请先取消隐藏"
+    bl_options = {"UNDO"}
+    domain: bpy.props.EnumProperty(items=[("EDGE", "变化边", ""), ("VERT", "权重变化点", ""),
+                                         ("FACE", "相邻面", "")], options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return _revision is not None and _poll_bake_influence_edit(context)
+
+    def execute(self, context):
+        from .. import bake_revision
+        try:
+            settings = _settings(context)
+            obj = _target_object(context, settings)
+            result = bake_revision.compare(obj, _revision_for(obj))
+            key = {"EDGE": "changed_edges", "VERT": "changed_vertices", "FACE": "faces"}[self.domain]
+            if not result[key]:
+                raise ValueError("没有可回选的变化项。")
+            _core().select_region(obj, dict(kind="indices", domain=self.domain, indices=result[key]))
+            settings.selector_source = "current"
+            settings.current_domain = self.domain
+            state.invalidate_preview(settings, require_preview=True)
+            _redraw(context)
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def _slot_scope_lines(result):
+    lines = [f"用面 {len(result['faces'])} · 指定边 {len(result['edges'])} · 共享点 {len(result['shared_vertices'])}"]
+    if result["other_slots"]:
+        slots = ", ".join(map(str, result["other_slots"][:10]))
+        lines.append("共享点还连接槽 " + slots + ("…" if len(result["other_slots"]) > 10 else ""))
+    if result["unassigned_edges"]:
+        lines.append(f"另有 {len(result['unassigned_edges'])} 条归属不明的指定边，未计入本槽。")
+    if result["hidden"]:
+        lines.append("含隐藏元素，取消隐藏后重新查看才可回选。")
+    return lines
+
+
+def _draw_slot_scope(layout, result, editing):
+    from .. import bake_slot_scope
+    for line in _slot_scope_lines(result):
+        layout.label(text=line)
+    if not editing:
+        layout.label(text="请在编辑模式下查看并回选。")
+    elif not result["hidden"]:
+        for domain, label in (("FACE", "本槽用面"), ("EDGE", "本槽指定边"), ("VERT", "跨槽共享点")):
+            if result[bake_slot_scope.DOMAINS[domain]]:
+                op = layout.operator("hard_surface.reselect_bake_slot_scope", text="回选" + label)
+                op.domain, op.expected = domain, result["stamp"]
+
+
+class HSW_OT_inspect_bake_slot_scope(bpy.types.Operator):
+    bl_idname = "hard_surface.inspect_bake_slot_scope"
+    bl_label = "查看本槽范围"
+    bl_description = "按槽号检查面、归属明确的指定边和跨槽共享点。预览槽为 -1 时查活动槽，编辑模式可回选"
+
+    @classmethod
+    def poll(cls, context):
+        settings = _settings(context)
+        return settings is not None and settings.tool == state.BAKE_EDGE and _poll_target(context)
+
+    def execute(self, context):
+        from .. import bake_slot_scope
+        settings = _settings(context)
+        try:
+            obj = _target_object(context, settings)
+            result = bake_slot_scope.inspect(obj, settings.bake_overlay_slot)
+            title = f"槽 {result['slot']} · {result['material']}"
+            self.report({"INFO"}, title + "  " + "  ".join(_slot_scope_lines(result)))
+            if not bpy.app.background:
+                editing = obj.mode == "EDIT"
+                def draw_scope(menu, _context):
+                    _draw_slot_scope(menu.layout, result, editing)
+                context.window_manager.popup_menu(draw_scope, title=title, icon="INFO")
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class HSW_OT_reselect_bake_slot_scope(bpy.types.Operator):
+    bl_idname = "hard_surface.reselect_bake_slot_scope"
+    bl_label = "回选倒角材质槽范围"
+    bl_description = "替换编辑选区，保留现有标记与权重。共享点可使用本槽覆盖单独调节"
+    bl_options = {"UNDO"}
+    domain: bpy.props.EnumProperty(items=[("FACE", "本槽用面", ""), ("EDGE", "本槽指定边", ""),
+                                         ("VERT", "跨槽共享点", "")], options={"SKIP_SAVE"})
+    expected: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return _poll_bake_influence_edit(context)
+
+    def execute(self, context):
+        from .. import bake_slot_scope
+        settings = _settings(context)
+        try:
+            obj = _target_object(context, settings)
+            bake_slot_scope.reselect(obj, settings.bake_overlay_slot, self.domain, self.expected)
+            settings.selector_source = "current"
+            settings.current_domain = self.domain
+            state.invalidate_preview(settings, require_preview=True)
+            _redraw(context)
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class HSW_OT_set_bake_slot_mask(bpy.types.Operator):
+    bl_idname = "hard_surface.set_bake_slot_mask"
+    bl_label = "设置本槽选区覆盖"
+    bl_description = "只改变本槽使用的选区权重，清除后沿用当前基础权重。预览槽为 -1 时使用活动槽"
+    bl_options = {"UNDO"}
+    clear: bpy.props.BoolProperty(name="清除选区覆盖", default=False, options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return _poll_bake_influence_edit(context)
+
+    def execute(self, context):
+        from .. import bake_slot_mask, bake_slot_scope
+        settings = _settings(context)
+        try:
+            obj = _target_object(context, settings)
+            index, _ = bake_slot_scope.resolve_slot(obj, settings.bake_overlay_slot)
+            weight = None if self.clear else settings.bake_influence
+            count = bake_slot_mask.set_selected(obj, index, weight)
+            result = "已恢复基础权重" if self.clear else f"已覆盖为 {weight:g}"
+            self.report({"INFO"}, f"槽 {index} 的 {count} 个顶点{result}。")
+            _redraw(context)
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class HSW_OT_inspect_bake_slot_mask(bpy.types.Operator):
+    bl_idname = "hard_surface.inspect_bake_slot_mask"
+    bl_label = "查看本槽覆盖"
+    bl_description = "显示本槽覆盖点数和前十个点的基础值、覆盖值。编辑模式优先显示本槽选区"
+
+    @classmethod
+    def poll(cls, context):
+        return HSW_OT_inspect_bake_slot_scope.poll(context)
+
+    def execute(self, context):
+        from .. import bake_slot_mask
+        settings = _settings(context)
+        try:
+            data = bake_slot_mask.inspect(_target_object(context, settings), settings.bake_overlay_slot)
+            title = f"槽 {data['slot']} · {data['material']}"
+            notes = [f"本槽共 {data['points']} 点，独立覆盖 {data['overrides']} 点。"]
+            if data["examples"]:
+                prefix = "本槽选区" if data["selected"] else "覆盖点"
+                notes.append(f"{prefix} · 显示前 {len(data['examples'])} 点")
+                for point in data["examples"]:
+                    value = point["override"]
+                    text = "沿用基础" if value is None else f"覆盖 {value:g}"
+                    notes.append(f"点 {point['vertex']}   基础 {point['base']:g}   {text}")
+            self.report({"INFO"}, title + "  " + "  ".join(notes))
+            if not bpy.app.background:
+                def draw_notice(menu, _context):
+                    for line in notes:
+                        menu.layout.label(text=line)
+                context.window_manager.popup_menu(draw_notice, title=title, icon="INFO")
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class HSW_OT_set_bake_influence(bpy.types.Operator):
+    bl_idname = "hard_surface.set_bake_influence"
+    bl_label = "设置选区倒角影响权重"
+    bl_description = "写入选中顶点和边端点的基础权重，影响沿用它的所有槽。首次创建时其余顶点为 1"
+    bl_options = {"UNDO"}
+    restore: bpy.props.BoolProperty(name="恢复为 1", default=False, options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return _poll_bake_influence_edit(context)
+
+    def execute(self, context):
+        from .. import bake_layer_mask
+        settings = _settings(context)
+        try:
+            weight = 1.0 if self.restore else settings.bake_influence
+            count = bake_layer_mask.set_selected(_target_object(context, settings), weight)
+            self.report({"INFO"}, f"已将 {count} 个顶点的倒角影响权重设为 {weight:g}。")
+            _redraw(context)
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class HSW_OT_remove_bake_influence(bpy.types.Operator):
+    bl_idname = "hard_surface.remove_bake_influence"
+    bl_label = "移除基础权重层"
+    bl_description = "移除整个网格的基础权重，保留各槽覆盖和边标记"
+    bl_options = {"UNDO"}
+    confirm: bpy.props.BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return _poll_bake_influence_edit(context)
+
+    def invoke(self, context, event):
+        self.confirm = True
+        return context.window_manager.invoke_confirm(
+            self, event, title=self.bl_label, confirm_text="移除",
+            message=f"将清除“{context.edit_object.name}”所有顶点的基础权重，保留各槽覆盖和边标记。")
+
+    def execute(self, context):
+        from .. import bake_layer_mask
+        try:
+            if not self.confirm:
+                raise ValueError("请先确认移除整个网格的倒角权重层。")
+            bake_layer_mask.remove(_target_object(context, _settings(context)))
+            self.report({"INFO"}, "已移除基础权重层，保留各槽覆盖和边标记。")
+            _redraw(context)
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class HSW_OT_inspect_bake_influence(bpy.types.Operator):
+    bl_idname = "hard_surface.inspect_bake_influence"
+    bl_label = "查看倒角影响权重"
+    bl_description = "只读全网格基础权重范围和保护点数，未建层时按全 1 计算。各槽覆盖另查"
+
+    @classmethod
+    def poll(cls, context):
+        settings = _settings(context)
+        return settings is not None and settings.tool == state.BAKE_EDGE and _poll_target(context)
+
+    def execute(self, context):
+        from .. import bake_layer_mask
+        try:
+            obj = _target_object(context, _settings(context))
+            data = bake_layer_mask.summary(obj)
+            if not data["exists"]:
+                msg = "未创建基础权重层，基础权重默认为 1。"
+            elif not data["vertex_count"]:
+                msg = "倒角影响层没有顶点。"
+            else:
+                msg = (f"基础权重 {data['min']:g} 至 {data['max']:g}，保护 {data['protected_count']} 点，"
+                       f"部分影响 {data['partial_count']} 点，完整影响 {data['full_count']} 点。")
+            self.report({"INFO"}, f"{obj.name}  {msg}")
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class HSW_OT_inspect_bake_weight_map(bpy.types.Operator):
+    bl_idname = "hard_surface.inspect_bake_weight_map"
+    bl_label = "检查各槽权重像素"
+    bl_description = "只读已标记材质槽的所有面。按指定 UV 和边长检查像素中心，不检查间距或模拟倒角亮度"
+
+    @classmethod
+    def poll(cls, context):
+        settings = _settings(context)
+        return (context.mode == "OBJECT" and settings is not None
+                and settings.tool == state.BAKE_EDGE and _poll_target(context))
+
+    def execute(self, context):
+        from .. import bake_edges, bake_slots, bake_weight_map
+        settings = _settings(context)
+        try:
+            obj = _target_object(context, settings)
+            marks = bake_edges.summary(obj)
+            owners = bake_slots.summarize(obj, marks["groups"])
+            focus = settings.bake_overlay_slot
+            slots = [s["slot"] for s in owners["slots"] if focus in (-1, s["slot"])]
+            active = obj.data.uv_layers.active
+            uv = settings.bake_overlay_uv or (active.name if active else "")
+            size = settings.bake_overlay_resolution
+            result = bake_weight_map.report(obj, slots, uv, size)
+            if "error" in result:
+                raise ValueError(result["error"])
+            title = f"{obj.name} · {uv} · {size} px"
+            labels = dict(ZERO="全零保护", FULL="完整影响", PARTIAL="均匀部分影响",
+                          VARIED="权重变化", NO_PIXELS="未采到像素")
+            notes = []
+            if owners["unassigned_edges"]:
+                notes.append("已跳过归属不明确的标记边。")
+            for row in result["slots"]:
+                prefix = f"槽 {row['slot']}  "
+                if "error" in row:
+                    notes.append(prefix + row["error"])
+                    continue
+                line = prefix + labels[row["status"]]
+                if row["covered_pixels"]:
+                    line += (f"  {row['min']:.4g} 至 {row['max']:.4g}，覆盖 {row['covered_pixels']} 像素，"
+                             f"部分影响 {row['partial_pixels']} 像素")
+                notes.append(line)
+                if row["missed_triangles"]:
+                    issue = "局部权重未采到" if row["missed_weight"] else "像素不足"
+                    notes.append(f"  {issue}，{row['missed_triangles']} 个三角面未覆盖像素中心。")
+                if row["single_sample_gradients"]:
+                    notes.append(f"  像素不足，{row['single_sample_gradients']} 个渐变三角面只覆盖一个像素中心。")
+            self.report({"INFO"}, title + "  " + "  ".join(notes))
+            if not bpy.app.background:
+                def draw_notice(menu, _context):
+                    for note in notes:
+                        menu.layout.label(text=note)
+                context.window_manager.popup_menu(draw_notice, title=title, icon="INFO")
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class HSW_OT_reselect_bake_edges(bpy.types.Operator):
+    bl_idname = "hard_surface.reselect_bake_edges"
+    bl_label = "按已写入的倒角标记回选"
+    bl_description = "从当前网格读取标记，仅改变选择。写入前仍需预览"
+    bl_options = {"REGISTER", "UNDO"}
+    mode: bpy.props.EnumProperty(items=[("SET", "同宽", ""), ("HOLD_SHARP", "保持锐利", "")])
+
+    @classmethod
+    def poll(cls, context):
+        settings = _settings(context)
+        return settings is not None and settings.tool == state.BAKE_EDGE and _poll_target(context)
+
+    def execute(self, context):
+        from .. import bake_edges
+        settings = _settings(context)
+        state.invalidate_preview(settings, require_preview=True)
+        try:
+            core = _core()
+            obj = _target_object(context, settings)
+            core.edit_scope.require_owner(obj)
+            bake_edges.require_static(obj)
+            width_prop = next(b.prop for b in state.iter_bindings(state.BAKE_EDGE) if b.name == "width_mm")
+            width = getattr(settings.params, width_prop)
+            info = bake_edges.summary(obj)
+            indices = [i for group in info["groups"] if group["mode"] == self.mode
+                       and (self.mode != "SET" or array("f", [group["width_mm"]])[0] == width)
+                       for i in group["indices"]]
+            if not indices:
+                raise ValueError("没有匹配的已写入标记。")
+            selector = {"kind": "indices", "domain": "EDGE", "indices": sorted(indices)}
+            core.preview(obj, selector)
+            _store_object_context(settings, context, obj)
+            _ensure_edit_target(context, obj)
+            core.select_region(obj, selector)
+            settings.selector_source = "current"
+            settings.current_domain = "EDGE"
+            _set_status(settings, f"已从网格回选 {len(indices)} 条边，写入前请先预览。", "SUCCESS")
+            _redraw(context)
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            _report_error(self, settings, context, str(exc))
             return {"CANCELLED"}
 
 
@@ -904,6 +1450,9 @@ class HSW_OT_execute(bpy.types.Operator):
             core = _core()
             target = _target_object(context, settings)
             core.edit_scope.require_owner(target)
+            if settings.tool == state.BAKE_EDGE:
+                from .. import bake_edges
+                bake_edges.require_static(target)
             if target.data.users - int(target.data.use_fake_user) > 1:
                 raise ValueError(
                     "目标网格数据被多个对象共享；请先设为单用户，避免影响其他对象。"
@@ -938,7 +1487,10 @@ class HSW_OT_execute(bpy.types.Operator):
                 )
 
             protect = None
-            if getattr(settings, "use_protect", False):
+            if settings.tool == state.BAKE_EDGE:
+                params["expected_mark_sha256"] = resolved["bake_preview"]["mark_sha256"]
+                protect = resolved["bake_preview"]["protect"]
+            elif getattr(settings, "use_protect", False):
                 protect_name = (settings.protect_group or "").strip()
                 if not protect_name:
                     raise ValueError("已启用保护顶点组，但未填写顶点组名称。")
@@ -950,7 +1502,10 @@ class HSW_OT_execute(bpy.types.Operator):
             repeat = max(1, int(getattr(settings, "repeat", 1)))
             allow_expansion = bool(getattr(settings, "allow_expansion", False))
 
-            snapshot = _snapshot_mesh(target)
+            # The mark transaction only commits its own layers and restores them
+            # on failure. A generic BMesh rollback would rewrite unrelated data.
+            if settings.tool != state.BAKE_EDGE:
+                snapshot = _snapshot_mesh(target)
             result = core.execute(
                 target,
                 settings.tool,
@@ -988,7 +1543,14 @@ class HSW_OT_execute(bpy.types.Operator):
             )
             kind = "SUCCESS"
 
-            if changed:
+            if settings.tool == state.BAKE_EDGE:
+                state.invalidate_preview(settings, require_preview=True)
+                for binding in state.iter_bindings(state.BAKE_EDGE):
+                    if binding.name == "create":
+                        setattr(settings.params, binding.prop, False)
+                count = result["passes"][0]["changed"]
+                message = f"已处理 {len(resolved['indices'])} 条边，改动 {count} 条标记。再改前先预览，交接前切回物体模式另存副本。"
+            elif changed:
                 state.invalidate_preview(
                     settings, None, require_preview=True
                 )
@@ -1022,6 +1584,8 @@ class HSW_OT_execute(bpy.types.Operator):
             self.report({"WARNING" if kind == "WARNING" else "INFO"}, message)
             return {"FINISHED"}
         except (ValueError, RuntimeError) as exc:
+            if settings.tool == state.BAKE_EDGE:
+                state.invalidate_preview(settings, require_preview=True)
             if committed:
                 message = "{} 已执行，但结果后处理失败：{}".format(label, exc)
                 _set_status(settings, message, "WARNING")
@@ -1052,6 +1616,8 @@ class HSW_OT_execute(bpy.types.Operator):
             return {"CANCELLED"}
         except Exception as exc:
             traceback.print_exc()
+            if settings.tool == state.BAKE_EDGE:
+                state.invalidate_preview(settings, require_preview=True)
             if committed:
                 message = "{} 已执行，但结果后处理失败：{}: {}".format(
                     label, type(exc).__name__, exc
@@ -1160,6 +1726,18 @@ CLASSES = (
     HSW_OT_enter_edit,
     HSW_OT_exit_edit,
     HSW_OT_preview_selection,
+    HSW_OT_inspect_bake_triangles,
+    HSW_OT_bake_revision,
+    HSW_OT_reselect_bake_revision,
+    HSW_OT_inspect_bake_slot_scope,
+    HSW_OT_reselect_bake_slot_scope,
+    HSW_OT_set_bake_slot_mask,
+    HSW_OT_inspect_bake_slot_mask,
+    HSW_OT_set_bake_influence,
+    HSW_OT_remove_bake_influence,
+    HSW_OT_inspect_bake_influence,
+    HSW_OT_inspect_bake_weight_map,
+    HSW_OT_reselect_bake_edges,
     HSW_OT_pick_path_direction,
     HSW_OT_execute,
     HSW_OT_reset_params,
@@ -1173,8 +1751,13 @@ def register():
         if existing is not None:
             state._unregister_class(existing)
         bpy.utils.register_class(cls)
+    if _clear_revision not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(_clear_revision)
 
 
 def unregister():
+    _clear_revision()
+    if _clear_revision in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(_clear_revision)
     for cls in reversed(CLASSES):
         state._unregister_class(cls)

@@ -231,6 +231,14 @@ TOOLS = {tool["tool"]: tool for tool in (
            ("EDGE",), False, None, {"value": unit(0.5, "绝对折痕权重")}, effect="attributes"),
     native("edge_bevel_weight", "设定边倒角权重", "写入选中边的 Blender 倒角权重。0 表示清除。",
            ("EDGE",), False, None, {"value": unit(0.5, "绝对倒角权重")}, effect="attributes"),
+    {**native("bake_edge", "烘焙倒角标记", "仅交接选中边的意图，不生成几何或贴图。回选后重新预览。",
+              ("EDGE",), False, None,
+              {"mode": {**text_option("SET", "操作", "SET", "HOLD_SHARP", "CLEAR"), "required": True},
+               "width_mm": number(0.2, "每侧宽度（毫米）", 0.0, 1000000.0),
+               "create": boolean(False, "首次建立标记"),
+               "expected_mark_sha256": {**option("string", "", "预览时的标记摘要"), "required": True}},
+              effect="attributes"),
+     "repeat": "只操作一次。改宽前重新预览。"},
     native("shade_smooth", "光滑着色", "使选中面使用光滑着色。",
            ("FACE",), False, "faces_shade_smooth", {}, effect="attributes"),
     native("shade_flat", "平面着色", "使选中面使用平面着色。",
@@ -679,6 +687,13 @@ def run(tool, params=None, *, allow_expansion=False, protected_indices=(), stage
         return mesh_precision_tools.run(tool, obj, mesh, selection, settings,
                                         lambda: _native(spec, domain, selection, settings))
     status = "FINISHED"
+    if tool == "native.bake_edge":
+        if not staged:
+            raise ValueError("Bake marks require the common staged mesh")
+        from . import bake_edges
+        if "width_mm" not in params:
+            settings["width_mm"] = 0.0
+        return bake_edges.write(obj, mesh, selection, settings)
     if tool == "native.smooth_normal":
         _smooth_normal(obj, mesh, settings)
     elif tool in {"native.edge_crease", "native.edge_bevel_weight"}:

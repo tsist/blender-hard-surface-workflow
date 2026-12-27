@@ -1,6 +1,7 @@
 """Run one named object operation from a Blender Text data-block."""
 
 import json
+import math
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, StringProperty
@@ -101,6 +102,29 @@ def _corner_notice(rows):
     return ("WARNING" if warning else "INFO"), "".join(messages)
 
 
+def _closure_notice(row):
+    """Point to the actual triangulation in the requested representation."""
+    failure = row.get("closure_failure")
+    if not failure:
+        return ""
+    kind = failure["stage"]
+    cause = {"edge_incidence": "三角边使用次数异常", "edge_orientation": "三角边绕序异常",
+             "vertex_fan": "顶点邻域异常", "empty": "缺少三角面"}.get(kind, "闭合检查失败")
+    samples = failure["samples"]
+    if not samples:
+        return cause
+    first = samples[0]
+    if "vertices" in first:
+        a, b = first["vertices"]
+        location = f"顶点 {a}–{b}，使用 {first['uses']} 次"
+        faces = list(dict.fromkeys(first.get("faces", [])))
+        if faces:
+            location += "，面 " + "、".join(map(str, faces[:4]))
+    else:
+        location = f"顶点 {first['vertex']}"
+    return f"{cause} {failure['count']} 处，首例{location}"
+
+
 def _geometry_notice(records):
     """Keep area, crossings and coplanar coverage distinct for each requested layer."""
     messages = []
@@ -112,6 +136,11 @@ def _geometry_notice(records):
         faces = sum(row["area_mm2"]["faces"]["at_or_below"] for row in rows)
         triangles = sum(row["area_mm2"]["triangles"]["at_or_below"] for row in rows)
         issues = []
+        # The same face index can mean different things on different objects.
+        failures = [(name, _closure_notice(obj[layer])) for name, obj in records.items()
+                    if layer in obj and obj[layer].get("closure_failure")]
+        if failures:
+            issues.append(f"{failures[0][0]} · {failures[0][1]}")
         checks = [row["self_intersection"] for row in rows if "self_intersection" in row]
         if any(c.get("strict_hits", c.get("strict_hits_lower_bound", 0)) for c in checks):
             issues.append("有自交")
@@ -139,13 +168,22 @@ def _bore_notice(measurement):
     if not path:
         return "WARNING", f"孔检查未完成 ({measurement['status']}). "
     section = measurement["sections"][0]
-    width = section.get("sampled_min_center_clearance_diameter_mm")
-    intro = f"本站采样净径 {width:.6f} mm。 " if width is not None else f"断面未核实 ({section['status']})。 "
+    # A slot can pull the fitted center far from the requested probe axis.
+    # Through tests and the window limit always use the seed, never that fit.
+    width = section.get("sampled_min_seed_clearance_diameter_mm")
+    intro = f"指定轴断面采样净径 {width:.6f} mm。 " if width is not None else ""
+    if section["status"] != "measured":
+        intro += f"断面未核实 ({section['status']})。 "
+    elif math.dist(section["seed_mm"], section["center_estimate_mm"]) > 1e-5:
+        other = section["sampled_min_center_clearance_diameter_mm"]
+        intro += f"另按估算中心采样 {other:.6f} mm，未用于通孔检查。 "
     wall = path.get("surface_limit")
     message = f"轴向射线 {path['status']}。 "
     warn = path["status"] != "clear_on_samples" or measurement["status"] != "measured"
     if wall:
         status = wall["status"]
+        if "min_axis_distance_mm" in wall:
+            message += f"窗口内壁到指定轴最短距离 {wall['min_axis_distance_mm']:.6f} mm。 "
         if status == "surface_inside_radius":
             message += f"孔壁侵入指定半径 {-wall['radial_margin_mm']:.6f} mm。 "
         elif status == "surface_outside_radius":
@@ -231,7 +269,8 @@ class HSW_OT_geometry_audit(bpy.types.Operator):
                 layout.prop(self, "bore_axis")
                 layout.prop(self, "half_depth_mm")
                 layout.prop(self, "through_radius_mm")
-                layout.label(text="正半径另查窗口内孔壁，断面直径只代表采样方向")
+                layout.label(text="沿指定轴查通孔，断面净径只代表采样方向")
+                layout.label(text="正半径另查窗口内壁到指定轴的最短距离")
 
     def _request(self, context):
         names = sorted(o.name for o in context.selected_objects if o.type == "MESH")
@@ -293,7 +332,11 @@ class HSW_OT_geometry_audit(bpy.types.Operator):
         elif self.mode in {"BORE", "WALL"}:
             measurement = result["measurements"][0]["representations"]["EVALUATED"]
             summary = measurement["status"] + ". "
-            if self.mode == "WALL" and "thickness_mm" in measurement:
+            failure = _closure_notice(result["objects"][context.object.name]["EVALUATED"])
+            if failure:
+                level = "WARNING"
+                summary = f"求值网格未通过闭合检查，无法测量。{failure}。"
+            elif self.mode == "WALL" and "thickness_mm" in measurement:
                 summary = f"Wall {measurement['thickness_mm']:.6g} mm. "
             elif self.mode == "BORE":
                 level, summary = _bore_notice(measurement)
